@@ -99,8 +99,8 @@ app.get("/api/test-email", async (req, res) => {
     
     const result = await emailService.sendEmail({
       to: process.env.EMAIL_USER,
-      subject: "Test Email Railway - " + new Date().toISOString(),
-      html: "<h1>Test réussi!</h1><p>Le service email fonctionne sur Railway.</p>"
+      subject: "Test Email - " + new Date().toISOString(),
+      html: "<h1>Test réussi!</h1><p>Le service email fonctionne.</p>"
     });
     
     return res.json({ success: true, messageId: result?.messageId });

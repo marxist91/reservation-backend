@@ -44,13 +44,12 @@ const config = {
   },
   
   production: (() => {
-    // Support Railway MYSQL_URL ou variables individuelles
     const mysqlUrl = process.env.MYSQL_URL || process.env.DATABASE_URL;
     
     console.log("🔍 DATABASE CONFIG: mysqlUrl =", mysqlUrl ? mysqlUrl.substring(0, 40) + "..." : "NON DÉFINI");
     
     if (mysqlUrl) {
-      // Parser l'URL MySQL de Railway
+      // Parser l'URL MySQL
       try {
         const url = new URL(mysqlUrl);
         console.log("🔍 MYSQL_URL parsé:", {

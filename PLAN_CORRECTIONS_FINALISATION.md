@@ -310,7 +310,7 @@ audit_logs
 5. **Formulaires** (React Hook Form + Yup)
 6. **Tableau de bord** (Charts.js / Recharts)
 7. **Tests E2E** (Cypress / Playwright)
-8. **Déploiement** (Vercel + Railway/Render)
+8. **Déploiement local**
 
 ---
 

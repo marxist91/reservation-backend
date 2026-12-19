@@ -225,14 +225,14 @@ React + Vite
 ### Phase 4 : Déploiement
 
 **Backend**
-- Railway / Render / Heroku
+- En local
 - OU VPS (DigitalOcean, AWS EC2)
 
 **Frontend**
-- Vercel / Netlify / Cloudflare Pages
+- En local
 
 **Base de Données**
-- MySQL hébergé (PlanetScale, Railway)
+- MySQL local
 - OU migrer vers PostgreSQL (plus d'options cloud)
 
 ---
