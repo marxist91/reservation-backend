@@ -1,3 +1,11 @@
+# Port Autonome de Lomé · Réservation de salles
+
+**Mise à jour du serveur Windows existant** — [Procédure et lot hors ligne pour l’API et l’interface](https://github.com/marxist91/reservation-backend/tree/pal-2026.12.22/livraison-windows).
+
+La version `pal-2026.12.22` utilise MySQL sur l’intranet du PAL. Conserver l’installation actuelle et sa configuration avant la bascule. Les anciennes instructions ci-dessous ne s’appliquent pas à cette mise à jour.
+
+---
+
 # 🏢 Système de Réservation de Salles
 
 > **Phase 3 Terminée** : Documentation automatique et validation complète ✅

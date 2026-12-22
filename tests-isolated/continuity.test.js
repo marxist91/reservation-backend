@@ -1,0 +1,51 @@
+const express = require('express');
+const request = require('supertest');
+const { createContinuity, gate } = require('../services/continuity');
+
+test('une seule sonde, reprise du planificateur et arrêt sans nouvelle opération', async () => {
+  const app = express();
+  const query = jest.fn().mockRejectedValueOnce(new Error('connexion refusée')).mockResolvedValue([]);
+  const scheduler = { run: jest.fn(), stop: jest.fn() };
+  const startScheduler = jest.fn(() => scheduler);
+  const state = createContinuity({ sequelize: { query }, startScheduler });
+  app.locals.continuity = state;
+  app.use(gate);
+  app.use((_req, res) => res.sendStatus(200));
+  await Promise.all([state.check(), state.check()]);
+  expect(query).toHaveBeenCalledTimes(1);
+  await request(app).get('/api/healthcheck').expect(200);
+  await request(app).get('/api/ready').expect(503, { status: 'unavailable' });
+  await request(app).post('/api/logout').expect(200);
+  await request(app).post('/api/reservations/create').expect('Retry-After', '3').expect(503);
+  expect(startScheduler).not.toHaveBeenCalled();
+  await state.check();
+  await request(app).get('/api/ready').expect(200, { status: 'ready' });
+  await state.check();
+  state.offline();
+  await state.check();
+  expect(startScheduler).toHaveBeenCalledTimes(1);
+  expect(scheduler.run).toHaveBeenCalledTimes(1);
+  let finish;
+  state.track(new Promise(resolve => { finish = resolve; }));
+  const stopped = jest.fn();
+  const stopping = state.stop().then(stopped);
+  await request(app).get('/api/ready').expect(503);
+  expect(stopped).not.toHaveBeenCalled();
+  finish();
+  await stopping;
+  expect(scheduler.stop).toHaveBeenCalledTimes(1);
+  expect(await state.check()).toBe(false);
+});
+
+test('une sonde tardive ne réactive pas le service pendant son arrêt', async () => {
+  let finish;
+  const sequelize = { query: () => new Promise(resolve => { finish = resolve; }) };
+  const startScheduler = jest.fn();
+  const state = createContinuity({ sequelize, startScheduler });
+  state.start();
+  const stopping = state.stop();
+  finish();
+  await stopping;
+  expect(state.available()).toBe(false);
+  expect(startScheduler).not.toHaveBeenCalled();
+});

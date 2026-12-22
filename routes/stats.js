@@ -2,47 +2,69 @@ const express = require('express');
 const router = express.Router();
 const authMiddleware = require('../middlewares/authMiddleware');
 const { sequelize, Sequelize } = require('../models');
+const { validators } = require('../middleware/validation');
+
+const { getProcessingMetrics } = require('../services/processingMetrics');
+const { verifyRole } = require('../middlewares/auth');
+const { ROLES_ANALYTICS_ACCESS } = require('../constants/permissions');
+
+router.use(authMiddleware, verifyRole(...ROLES_ANALYTICS_ACCESS));
+
+router.get('/processing', validators.validateProcessingQuery, async (req, res, next) => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    res.json(await getProcessingMetrics(sequelize, req.query, req.app.locals.decisionTargetHours));
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Les dates de Lomé sont en UTC. Une borne exclusive inclut toute la dernière journée.
+const period = 'r.date_debut >= :startDate AND r.date_debut < DATE_ADD(:endDate, INTERVAL 1 DAY)';
+function filters({ startDate, endDate, statut }) {
+  const clauses = [];
+  const replacements = {};
+  if (startDate) {
+    clauses.push('r.date_debut >= :startDate');
+    replacements.startDate = startDate;
+  }
+  if (endDate) {
+    clauses.push('r.date_debut < DATE_ADD(:endDate, INTERVAL 1 DAY)');
+    replacements.endDate = endDate;
+  }
+  if (statut) {
+    clauses.push('r.statut = :statut');
+    replacements.statut = { pending: 'en_attente', validated: 'validee', rejected: 'rejetee' }[statut] || statut;
+  }
+  return { whereSQL: clauses.length ? 'WHERE ' + clauses.join(' AND ') : '', replacements };
+}
+
+// Les compteurs et l’évolution utilisent exactement les mêmes lignes journalières.
+function totalsByDay(rows) {
+  const totals = { total: 0, validees: 0, en_attente: 0, rejetees: 0, annulees: 0, terminees: 0 };
+  const keys = Object.keys(totals);
+  for (const row of rows) {
+    for (const key of keys) totals[key] += Number(row[key] ?? 0);
+  }
+  return totals;
+}
+
+const rate = (value, total) => total ? (100 * value / total).toFixed(1) : '0';
+
+const breakdown = `
+  COUNT(CASE WHEN r.statut = 'validee' THEN 1 END) AS validees,
+  COUNT(CASE WHEN r.statut = 'en_attente' THEN 1 END) AS en_attente,
+  COUNT(CASE WHEN r.statut = 'rejetee' THEN 1 END) AS rejetees,
+  COUNT(CASE WHEN r.statut = 'annulee' THEN 1 END) AS annulees,
+  COUNT(CASE WHEN r.statut = 'terminee' THEN 1 END) AS terminees`;
 
 // GET /api/stats/reservations-by-department
 // Accepts optional query params: startDate (YYYY-MM-DD), endDate (YYYY-MM-DD), statut
 // Pagination: page (1-based) and pageSize OR limit & offset
-router.get('/reservations-by-department', authMiddleware, async (req, res) => {
+router.get('/reservations-by-department', validators.validateStatisticsQuery, async (req, res) => {
   try {
-    const { startDate, endDate, statut, page, pageSize, limit, offset } = req.query;
-
-    // Build WHERE clauses and replacements to avoid SQL injection
-    const whereClauses = [];
-    const replacements = {};
-
-    if (startDate && endDate) {
-      whereClauses.push('(r.date_debut BETWEEN :startDate AND :endDate)');
-      replacements.startDate = startDate;
-      replacements.endDate = endDate;
-    } else if (startDate) {
-      whereClauses.push('(r.date_debut >= :startDate)');
-      replacements.startDate = startDate;
-    } else if (endDate) {
-      whereClauses.push('(r.date_debut <= :endDate)');
-      replacements.endDate = endDate;
-    }
-
-    if (statut) {
-      const s = String(statut).toLowerCase();
-      // Map similar status words to groups
-      if (s === 'confirmee' || s === 'validee' || s === 'confirm' || s === 'validated') {
-        whereClauses.push("(r.statut IN ('confirmee','validee'))");
-      } else if (s === 'rejetee' || s === 'refusee' || s === 'annulee' || s === 'rejected') {
-        whereClauses.push("(r.statut IN ('rejetee','refusee','annulee'))");
-      } else if (s === 'en_attente' || s === 'pending') {
-        whereClauses.push("(r.statut = 'en_attente')");
-      } else {
-        const safeStatut = s.replace(/[^a-zA-Z0-9_]/g, '');
-        whereClauses.push('(r.statut = :statut)');
-        replacements.statut = safeStatut;
-      }
-    }
-
-    const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    const { page, pageSize, limit, offset } = req.query;
+    const { whereSQL, replacements } = filters(req.query);
 
     // Pagination defaults
     let limitNum = 100; // default page size
@@ -72,7 +94,7 @@ router.get('/reservations-by-department', authMiddleware, async (req, res) => {
       LEFT JOIN departments d ON r.department_id = d.id
       ${whereSQL}
       GROUP BY d.id, d.name
-      ORDER BY count DESC
+      ORDER BY count DESC, d.name, d.id
     `;
 
     // Limited results with pagination
@@ -82,7 +104,7 @@ router.get('/reservations-by-department', authMiddleware, async (req, res) => {
 
     // Total count of distinct departments for the same filter (for pagination UI)
     const countQuery = `
-      SELECT COUNT(DISTINCT d.id) AS total
+      SELECT COUNT(DISTINCT COALESCE(d.id, 0)) AS total
       FROM reservations r
       LEFT JOIN departments d ON r.department_id = d.id
       ${whereSQL}
@@ -100,106 +122,24 @@ router.get('/reservations-by-department', authMiddleware, async (req, res) => {
 
 // New endpoint: GET /api/stats/overview
 // Returns a consolidated statistics object for the frontend (KPIs, top rooms, evolution, status distribution, departments, room occupancy)
-router.get('/overview', authMiddleware, async (req, res) => {
+router.get('/overview', validators.validateStatisticsQuery, async (req, res) => {
   try {
-    const { startDate, endDate, statut } = req.query;
-    const whereClauses = [];
-    const replacements = {};
-
-    if (startDate && endDate) {
-      whereClauses.push('(r.date_debut BETWEEN :startDate AND :endDate)');
-      replacements.startDate = startDate;
-      replacements.endDate = endDate;
-    } else if (startDate) {
-      whereClauses.push('(r.date_debut >= :startDate)');
-      replacements.startDate = startDate;
-    } else if (endDate) {
-      whereClauses.push('(r.date_debut <= :endDate)');
-      replacements.endDate = endDate;
-    }
-
-    if (statut) {
-      const s = String(statut).toLowerCase();
-      if (s === 'confirmee' || s === 'validee' || s === 'confirm' || s === 'validated') {
-        whereClauses.push("(r.statut IN ('confirmee','validee'))");
-      } else if (s === 'rejetee' || s === 'refusee' || s === 'annulee' || s === 'rejected') {
-        whereClauses.push("(r.statut IN ('rejetee','refusee','annulee'))");
-      } else if (s === 'en_attente' || s === 'pending') {
-        whereClauses.push("(r.statut = 'en_attente')");
-      } else {
-        const safeStatut = s.replace(/[^a-zA-Z0-9_]/g, '');
-        whereClauses.push('(r.statut = :statut)');
-        replacements.statut = safeStatut;
-      }
-    }
-
-    const whereSQL = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
-
-    // KPIs: total, confirmed, pending, rejected
-    const kpiQuery = `
-      SELECT
-        COUNT(*) AS total,
-        SUM(CASE WHEN r.statut IN ('confirmee','validee') THEN 1 ELSE 0 END) AS confirmed,
-        SUM(CASE WHEN r.statut = 'en_attente' THEN 1 ELSE 0 END) AS pending,
-        SUM(CASE WHEN r.statut IN ('rejetee','refusee','annulee') THEN 1 ELSE 0 END) AS rejected
-      FROM reservations r
-      ${whereSQL}
-    `;
-
-    const kpiRes = await sequelize.query(kpiQuery, { replacements, type: Sequelize.QueryTypes.SELECT });
-    const kpis = kpiRes && kpiRes[0] ? kpiRes[0] : { total: 0, confirmed: 0, pending: 0, rejected: 0 };
-
-    // taux validation / rejet
-    const totalCount = Number(kpis.total) || 0;
-    const tauxValidation = totalCount > 0 ? ((Number(kpis.confirmed) / totalCount) * 100).toFixed(1) : '0';
-    const tauxRejet = totalCount > 0 ? ((Number(kpis.rejected) / totalCount) * 100).toFixed(1) : '0';
-
-    // Top salles
-    const topSallesQuery = `
-      SELECT rm.id AS room_id, rm.nom AS nom, COUNT(r.id) AS count
-      FROM reservations r
-      LEFT JOIN rooms rm ON r.room_id = rm.id
-      ${whereSQL}
-      GROUP BY rm.id, rm.nom
-      ORDER BY count DESC
-      LIMIT 5
-    `;
-    const topSalles = await sequelize.query(topSallesQuery, { replacements, type: Sequelize.QueryTypes.SELECT });
-
-    // Evolution per day between startDate and endDate (grouped by DATE(date_debut))
-    // If no range provided, default to last 30 days
-    let evoStart = replacements.startDate;
-    let evoEnd = replacements.endDate;
-    if (!evoStart || !evoEnd) {
-      const now = new Date();
-      const end = now.toISOString().slice(0, 10);
-      const start = new Date(now.getTime() - (29 * 24 * 60 * 60 * 1000)).toISOString().slice(0, 10);
-      evoStart = evoStart || start;
-      evoEnd = evoEnd || end;
-    }
-
-    const evoReplacements = { startDate: evoStart, endDate: evoEnd };
+    const { whereSQL, replacements } = filters(req.query);
     const evolutionQuery = `
-      SELECT DATE(r.date_debut) AS day,
-        COUNT(*) AS total,
-        SUM(CASE WHEN r.statut IN ('confirmee','validee') THEN 1 ELSE 0 END) AS confirmees,
-        SUM(CASE WHEN r.statut = 'en_attente' THEN 1 ELSE 0 END) AS enAttente,
-        SUM(CASE WHEN r.statut IN ('rejetee','refusee','annulee') THEN 1 ELSE 0 END) AS rejetees
-      FROM reservations r
-      WHERE DATE(r.date_debut) BETWEEN :startDate AND :endDate
-      GROUP BY DATE(r.date_debut)
-      ORDER BY DATE(r.date_debut) ASC
-    `;
-    const evolutionRows = await sequelize.query(evolutionQuery, { replacements: evoReplacements, type: Sequelize.QueryTypes.SELECT });
-
-    // Status distribution
-    const statutQuery = `
-      SELECT r.statut AS name, COUNT(r.id) AS value
+      SELECT DATE_FORMAT(r.date_debut, '%Y-%m-%d') AS day, COUNT(*) AS total,
+        ${breakdown}
       FROM reservations r
       ${whereSQL}
-      GROUP BY r.statut
+      GROUP BY day
+      ORDER BY day ASC
     `;
-    const statutData = await sequelize.query(statutQuery, { replacements, type: Sequelize.QueryTypes.SELECT });
+    const evolutionRows = await sequelize.query(evolutionQuery, { replacements, type: Sequelize.QueryTypes.SELECT });
+
+    const totals = totalsByDay(evolutionRows);
+    const statutData = [
+      ['en_attente', totals.en_attente], ['validee', totals.validees], ['rejetee', totals.rejetees],
+      ['annulee', totals.annulees], ['terminee', totals.terminees]
+    ].filter(([, value]) => value > 0).map(([name, value]) => ({ name, value }));
 
     // Top departments (reuse existing query logic but limit 5)
     const deptQuery = `
@@ -208,32 +148,38 @@ router.get('/overview', authMiddleware, async (req, res) => {
       LEFT JOIN departments d ON r.department_id = d.id
       ${whereSQL}
       GROUP BY d.id, d.name
-      ORDER BY count DESC
+      ORDER BY count DESC, d.name, d.id
       LIMIT 5
     `;
     const topDepartments = await sequelize.query(deptQuery, { replacements, type: Sequelize.QueryTypes.SELECT });
 
-    // Room occupancy: reservations per room (confirmed) + room capacity
-    const roomOccupancyQuery = `
-      SELECT rm.id AS room_id, rm.nom AS nom, rm.capacite AS capacite,
-        SUM(CASE WHEN r.statut IN ('confirmee','validee') THEN 1 ELSE 0 END) AS reservations
+    // Conserver les salles sans activité dans l’occupation non filtrée uniquement.
+    const roomsQuery = `
+      SELECT rm.id AS room_id, rm.nom, rm.capacite, COUNT(r.id) AS count,
+        SUM(CASE WHEN r.statut = 'validee' THEN 1 ELSE 0 END) AS reservations
       FROM rooms rm
       LEFT JOIN reservations r ON r.room_id = rm.id
-      ${whereSQL ? whereSQL.replace(/r\./g, 'r.') : ''}
+      ${whereSQL}
       GROUP BY rm.id, rm.nom, rm.capacite
-      ORDER BY reservations DESC
+      ORDER BY count DESC, rm.nom, rm.id
     `;
-    const roomOccupancy = await sequelize.query(roomOccupancyQuery, { replacements, type: Sequelize.QueryTypes.SELECT });
+    const rooms = await sequelize.query(roomsQuery, { replacements, type: Sequelize.QueryTypes.SELECT });
+    const topSalles = rooms.filter(row => row.count > 0).slice(0, 5)
+      .map(({ room_id, nom, count }) => ({ room_id, nom, count }));
+    const roomOccupancy = rooms.map(({ room_id, nom, capacite, reservations }) =>
+      ({ room_id, nom, capacite, reservations })).sort((a, b) => b.reservations - a.reservations);
 
     return res.json({
-      total: Number(kpis.total) || 0,
-      confirmed: Number(kpis.confirmed) || 0,
-      pending: Number(kpis.pending) || 0,
-      rejected: Number(kpis.rejected) || 0,
-      tauxValidation,
-      tauxRejet,
+      total: totals.total,
+      confirmed: totals.validees,
+      pending: totals.en_attente,
+      rejected: totals.rejetees,
+      cancelled: totals.annulees,
+      completed: totals.terminees,
+      tauxValidation: rate(totals.validees, totals.total),
+      tauxRejet: rate(totals.rejetees, totals.total),
       topSalles,
-      evolutionData: evolutionRows,
+      evolutionData: evolutionRows.map(({ en_attente, ...row }) => ({ ...row, enAttente: en_attente })),
       statutData,
       topDepartments,
       roomOccupancy,
@@ -247,91 +193,27 @@ router.get('/overview', authMiddleware, async (req, res) => {
 // GET /api/stats/weekly-report
 // Rapport hebdomadaire/mensuel pour les réunions des directeurs
 // Accepte des paramètres optionnels: startDate, endDate, type (week/month)
-router.get('/weekly-report', authMiddleware, async (req, res) => {
+router.get('/weekly-report', validators.validateWeeklyReportQuery, async (req, res) => {
   try {
     const { startDate: queryStart, endDate: queryEnd, type = 'week' } = req.query;
     
-    let lastWeekStart, lastWeekEnd, prevWeekStart, prevWeekEnd;
-    
-    if (queryStart && queryEnd) {
-      // Utiliser les dates fournies
-      lastWeekStart = queryStart;
-      lastWeekEnd = queryEnd;
-      
-      // Calculer la période précédente équivalente
-      const start = new Date(queryStart);
-      const end = new Date(queryEnd);
-      const diffDays = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1;
-      
-      const prevEnd = new Date(start);
-      prevEnd.setDate(prevEnd.getDate() - 1);
-      const prevStart = new Date(prevEnd);
-      prevStart.setDate(prevStart.getDate() - diffDays + 1);
-      
-      prevWeekStart = prevStart.toISOString().slice(0, 10);
-      prevWeekEnd = prevEnd.toISOString().slice(0, 10);
-    } else if (type === 'month') {
-      // Mois précédent
-      const now = new Date();
-      const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-      const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0);
-      
-      lastWeekStart = lastMonth.toISOString().slice(0, 10);
-      lastWeekEnd = lastMonthEnd.toISOString().slice(0, 10);
-      
-      // Mois d'avant
-      const prevMonth = new Date(now.getFullYear(), now.getMonth() - 2, 1);
-      const prevMonthEnd = new Date(now.getFullYear(), now.getMonth() - 1, 0);
-      
-      prevWeekStart = prevMonth.toISOString().slice(0, 10);
-      prevWeekEnd = prevMonthEnd.toISOString().slice(0, 10);
-    } else {
-      // Calculer les dates de la semaine passée (lundi à dimanche) - comportement par défaut
-      const now = new Date();
-      const dayOfWeek = now.getDay();
-      const diffToLastMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
-      
-      // Semaine actuelle (en cours)
-      const thisMonday = new Date(now);
-      thisMonday.setDate(now.getDate() - diffToLastMonday);
-      thisMonday.setHours(0, 0, 0, 0);
-      
-      // Semaine passée (celle qu'on rapporte)
-      const lastMonday = new Date(thisMonday);
-      lastMonday.setDate(thisMonday.getDate() - 7);
-      const lastSunday = new Date(thisMonday);
-      lastSunday.setDate(thisMonday.getDate() - 1);
-      lastSunday.setHours(23, 59, 59, 999);
-      
-      // Semaine d'avant (pour comparaison)
-      const prevMonday = new Date(lastMonday);
-      prevMonday.setDate(lastMonday.getDate() - 7);
-      const prevSunday = new Date(lastMonday);
-      prevSunday.setDate(lastMonday.getDate() - 1);
-      
-      const formatDate = (d) => d.toISOString().slice(0, 10);
-      lastWeekStart = formatDate(lastMonday);
-      lastWeekEnd = formatDate(lastSunday);
-      prevWeekStart = formatDate(prevMonday);
-      prevWeekEnd = formatDate(prevSunday);
-    }
+    const dateKey = date => date.toISOString().slice(0, 10);
+    const shiftDays = (date, n) => new Date(date.getTime() + n * 86400000);
+    const today = new Date();
+    const monthStart = (day, delta) => new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth() + delta, 1));
+    const monday = shiftDays(today, -((today.getUTCDay() + 6) % 7));
+    const monthly = type === 'month';
+    const start = queryStart ? new Date(queryStart) : monthly ? monthStart(today, -1) : shiftDays(monday, -7);
+    const end = queryEnd ? new Date(queryEnd) : shiftDays(monthly ? monthStart(today, 0) : monday, -1);
+    const fullMonth = monthly && start.getUTCDate() === 1 && dateKey(end) === dateKey(shiftDays(monthStart(start, 1), -1));
+    const lastWeekStart = dateKey(start);
+    const lastWeekEnd = dateKey(end);
+    const prevWeekStart = dateKey(fullMonth ? monthStart(start, -1) : shiftDays(start, -1 - (end - start) / 86400000));
+    const prevWeekEnd = dateKey(shiftDays(start, -1));
 
-    // 1. KPIs de la semaine passée (basé sur date_debut = date de la réservation)
-    const kpiQuery = `
-      SELECT
-        COUNT(*) AS total,
-        SUM(CASE WHEN r.statut IN ('confirmee','validee') THEN 1 ELSE 0 END) AS confirmed,
-        SUM(CASE WHEN r.statut = 'en_attente' THEN 1 ELSE 0 END) AS pending,
-        SUM(CASE WHEN r.statut IN ('rejetee','refusee','annulee') THEN 1 ELSE 0 END) AS rejected
-      FROM reservations r
-      WHERE DATE(r.date_debut) BETWEEN :startDate AND :endDate
-    `;
-
-    const [lastWeekKpis] = await sequelize.query(kpiQuery, { 
-      replacements: { startDate: lastWeekStart, endDate: lastWeekEnd }, 
-      type: Sequelize.QueryTypes.SELECT 
-    });
-
+    const kpiQuery = `SELECT COUNT(*) AS total,
+      COUNT(CASE WHEN r.statut = 'validee' THEN 1 END) AS confirmed
+      FROM reservations r WHERE ${period}`;
     const [prevWeekKpis] = await sequelize.query(kpiQuery, { 
       replacements: { startDate: prevWeekStart, endDate: prevWeekEnd }, 
       type: Sequelize.QueryTypes.SELECT 
@@ -341,21 +223,19 @@ router.get('/weekly-report', authMiddleware, async (req, res) => {
     const calcEvolution = (current, previous) => {
       const curr = Number(current) || 0;
       const prev = Number(previous) || 0;
-      if (prev === 0) return curr > 0 ? 100 : 0;
+      if (prev === 0) return curr > 0 ? null : '0';
       return ((curr - prev) / prev * 100).toFixed(1);
     };
 
     // 2. Top 5 salles les plus réservées
     const topSallesQuery = `
       SELECT rm.id, rm.nom, COUNT(r.id) AS reservations,
-        SUM(CASE WHEN r.statut IN ('confirmee','validee') THEN 1 ELSE 0 END) AS confirmees,
-        SUM(CASE WHEN r.statut = 'en_attente' THEN 1 ELSE 0 END) AS en_attente,
-        SUM(CASE WHEN r.statut IN ('rejetee','refusee','annulee') THEN 1 ELSE 0 END) AS rejetees
+        ${breakdown}
       FROM reservations r
       LEFT JOIN rooms rm ON r.room_id = rm.id
-      WHERE DATE(r.date_debut) BETWEEN :startDate AND :endDate
+      WHERE ${period}
       GROUP BY rm.id, rm.nom
-      ORDER BY reservations DESC
+      ORDER BY reservations DESC, rm.nom, rm.id
       LIMIT 5
     `;
     const topSalles = await sequelize.query(topSallesQuery, { 
@@ -366,12 +246,12 @@ router.get('/weekly-report', authMiddleware, async (req, res) => {
     // 3. Top 5 départements les plus actifs
     const topDeptQuery = `
       SELECT d.id, COALESCE(d.name, 'Non renseigné') AS name, COUNT(r.id) AS reservations,
-        SUM(CASE WHEN r.statut IN ('confirmee','validee') THEN 1 ELSE 0 END) AS confirmees
+        ${breakdown}
       FROM reservations r
       LEFT JOIN departments d ON r.department_id = d.id
-      WHERE DATE(r.date_debut) BETWEEN :startDate AND :endDate
+      WHERE ${period}
       GROUP BY d.id, d.name
-      ORDER BY reservations DESC
+      ORDER BY reservations DESC, d.name, d.id
       LIMIT 5
     `;
     const topDepartments = await sequelize.query(topDeptQuery, { 
@@ -382,16 +262,14 @@ router.get('/weekly-report', authMiddleware, async (req, res) => {
     // 4. Évolution jour par jour de la semaine
     const dailyQuery = `
       SELECT 
-        DATE(r.date_debut) AS date,
+        DATE_FORMAT(r.date_debut, '%Y-%m-%d') AS date,
         DAYNAME(r.date_debut) AS jour,
         COUNT(*) AS total,
-        SUM(CASE WHEN r.statut IN ('confirmee','validee') THEN 1 ELSE 0 END) AS confirmees,
-        SUM(CASE WHEN r.statut = 'en_attente' THEN 1 ELSE 0 END) AS en_attente,
-        SUM(CASE WHEN r.statut IN ('rejetee','refusee','annulee') THEN 1 ELSE 0 END) AS rejetees
+        ${breakdown}
       FROM reservations r
-      WHERE DATE(r.date_debut) BETWEEN :startDate AND :endDate
-      GROUP BY DATE(r.date_debut), DAYNAME(r.date_debut)
-      ORDER BY DATE(r.date_debut) ASC
+      WHERE ${period}
+      GROUP BY 1, 2
+      ORDER BY 1 ASC
     `;
     const dailyStats = await sequelize.query(dailyQuery, { 
       replacements: { startDate: lastWeekStart, endDate: lastWeekEnd }, 
@@ -415,7 +293,7 @@ router.get('/weekly-report', authMiddleware, async (req, res) => {
       LEFT JOIN rooms rm ON r.room_id = rm.id
       LEFT JOIN users u ON r.user_id = u.id
       LEFT JOIN departments d ON r.department_id = d.id
-      WHERE DATE(r.date_debut) BETWEEN :startDate AND :endDate
+      WHERE ${period}
       ORDER BY r.date_debut ASC
     `;
     const reservations = await sequelize.query(reservationsQuery, { 
@@ -423,25 +301,17 @@ router.get('/weekly-report', authMiddleware, async (req, res) => {
       type: Sequelize.QueryTypes.SELECT 
     });
 
-    // Construire le rapport
+    const totals = totalsByDay(dailyStats);
     const report = {
       periode: {
         debut: lastWeekStart,
         fin: lastWeekEnd,
         semainePrecedente: { debut: prevWeekStart, fin: prevWeekEnd }
       },
-      resume: {
-        total: Number(lastWeekKpis?.total) || 0,
-        confirmees: Number(lastWeekKpis?.confirmed) || 0,
-        en_attente: Number(lastWeekKpis?.pending) || 0,
-        rejetees: Number(lastWeekKpis?.rejected) || 0,
-        tauxValidation: lastWeekKpis?.total > 0 
-          ? ((Number(lastWeekKpis?.confirmed) / Number(lastWeekKpis?.total)) * 100).toFixed(1) 
-          : '0',
-      },
+      resume: { ...totals, tauxValidation: rate(totals.validees, totals.total) },
       evolution: {
-        total: calcEvolution(lastWeekKpis?.total, prevWeekKpis?.total),
-        confirmees: calcEvolution(lastWeekKpis?.confirmed, prevWeekKpis?.confirmed),
+        total: calcEvolution(totals.total, prevWeekKpis?.total),
+        validees: calcEvolution(totals.validees, prevWeekKpis?.confirmed),
       },
       topSalles,
       topDepartments,

@@ -3,9 +3,10 @@
     "username": "root",
     "password": "",
     "database": "reservation_salles",
-    "host": "localhost",
-    "port": 3309,
+    "host": "127.0.0.1",
+    "port": 3306,
     "dialect": "mysql",
+    "timezone": "+00:00",
     "logging": false,
     "pool": {
       "max": 5,
@@ -23,14 +24,16 @@
     "username": "root",
     "password": "",
     "database": "reservation_salles_test",
-    "host": "localhost",
-    "port": 3309,
+    "host": "127.0.0.1",
+    "port": 3306,
     "dialect": "mysql",
+    "timezone": "+00:00",
     "logging": false
   },
   "production": {
     "use_env_variable": "DATABASE_URL",
     "dialect": "mysql",
+    "timezone": "+00:00",
     "logging": false,
     "pool": {
       "max": 20,

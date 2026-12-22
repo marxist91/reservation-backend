@@ -1,48 +1,74 @@
+const { unavailable } = require('../services/continuity');
+const { track } = require('../services/auditContext');
+const { findOpenSession } = require('../services/accessSessions');
 const jwt = require("jsonwebtoken");
-const { User } = require("../models"); // 🔄 assure-toi d’avoir ce import si tu enrichis avec Sequelize
-const SECRET = process.env.JWT_SECRET || "secret-jwt-key"; // 🔐 fallback en dev
+const logger = require('../helpers/logger');
+const { User } = require("../models");
+const { getJwtSecret, JWT_VERIFY_OPTIONS } = require("../config/jwt");
+const { getSessionToken, clearSessionCookies } = require('./sessionCookies');
 
 module.exports = async function (req, res, next) {
-  const authHeader = req.headers.authorization;
+  const token = getSessionToken(req);
 
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  if (!token) {
     return res.status(401).json({ error: "⛔ Token manquant ou invalide" });
   }
 
-  const token = authHeader.split(" ")[1];
-
   try {
-    const decoded = jwt.verify(token, SECRET);
+    const decoded = jwt.verify(token, getJwtSecret(), JWT_VERIFY_OPTIONS);
 
-    const { id, role, email } = decoded;
+    const { id, sub, jti, sv } = decoded;
 
-    if (!id || !role) {
-      return res.status(403).json({ error: "⛔ Token invalide ou incomplet" });
+    if (!id || !sub || String(id) !== String(sub) || !jti || !Number.isInteger(sv) || sv < 0) {
+      if (req.headers.cookie) clearSessionCookies(res);
+      return res.status(401).json({ error: "⛔ Token invalide ou incomplet" });
     }
-
-    // ✅ Enrichissement optionnel avec Sequelize
-    let userData = { id, role, email };
 
     try {
-      const userFromDB = await User.findByPk(id);
-      if (userFromDB) {
-        userData.nom = userFromDB.nom;
-        userData.role = userFromDB.role;
-        userData.email = userFromDB.email;
+      const userFromDB = await User.findByPk(id, {
+        attributes: ["id", "nom", "prenom", "email", "role", "poste", "telephone", "actif", "session_version"]
+      });
+
+      if (!userFromDB || !userFromDB.actif) {
+        if (req.headers.cookie) clearSessionCookies(res);
+        return res.status(401).json({
+          error: "⛔ Session invalide ou compte désactivé"
+        });
       }
+
+      if (sv !== Number(userFromDB.session_version || 0)) {
+        if (req.headers.cookie) clearSessionCookies(res);
+        return res.status(401).json({
+          error: "⛔ Session révoquée. Veuillez vous reconnecter"
+        });
+      }
+
+      req.accessId = await findOpenSession(id, jti, !['GET', 'HEAD', 'OPTIONS'].includes(req.method));
+      if (!req.accessId) {
+        if (req.headers.cookie) clearSessionCookies(res);
+        return res.status(401).json({ error: 'Session terminée. Veuillez vous reconnecter.' });
+      }
+      // Le rôle courant vient de la base, jamais du jeton seul.
+      req.user = {
+        id: userFromDB.id,
+        nom: userFromDB.nom,
+        prenom: userFromDB.prenom,
+        role: userFromDB.role,
+        email: userFromDB.email,
+        poste: userFromDB.poste,
+        telephone: userFromDB.telephone,
+        sessionId: jti
+      };
     } catch (dbError) {
-      console.warn("⚠️ Impossible d'enrichir l'utilisateur depuis la DB :", dbError.message);
+      logger.error("Vérification du compte impossible", dbError);
+      return unavailable(res);
     }
 
-    req.user = userData;
-
-    // 🔎 Log dev — désactiver en prod
-    console.log("🔐 Utilisateur connecté :", req.user);
-
-    next();
+    return track(req, next);
   } catch (error) {
-    console.error("❌ Erreur JWT :", error);
-    return res.status(403).json({ error: "⛔ Accès interdit : token non valide" });
+    logger.warn('Jeton JWT refusé', { code: error.name });
+    if (req.headers.cookie) clearSessionCookies(res);
+    return res.status(401).json({ error: "⛔ Token expiré ou non valide" });
   }
 };
 

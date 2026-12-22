@@ -1,71 +1,27 @@
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
+const { compareLoginPassword } = require('../services/loginPassword');
 const jwt = require('jsonwebtoken');
+const { register, endSession } = require('../services/accessSessions');
+const { getJwtSecret, getJwtSignOptions } = require('../config/jwt');
 
 // Middlewares
 const { validators } = require('../middleware/validation');
-const { catchAsync, AppError, ConflictError } = require('../middleware/errorHandler');
+const { catchAsync, AppError } = require('../middleware/errorHandler');
+const { loginIpLimiter, loginAccountLimiter } = require('../middlewares/rateLimits');
+const { loginProgressiveDelay } = require('../middlewares/loginProtection');
+const { setSessionCookies, clearSessionCookies } = require('../middlewares/sessionCookies');
 
 // Models
-const { User } = require('../models');
+const { User, History, sequelize } = require('../models');
+const authMiddleware = require('../middlewares/authMiddleware');
 
 // Helpers
 const logger = require('../helpers/logger');
 
-// Utils
-const JWT_ISSUER = 'reservation-backend';
-const JWT_AUDIENCE = 'reservation-app';
-const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
-const JWT_SECRET = process.env.JWT_SECRET;
-
-/**
- * @route POST /api/auth/register
- * @desc Inscription d'un utilisateur
- * @access Public
- */
-router.post('/register',
-  validators.validateRegister,
-  catchAsync(async (req, res, next) => {
-    const { nom, prenom, email, password, role, poste, telephone } = req.body;
-
-    const existingUser = await User.findOne({ where: { email } });
-    if (existingUser) {
-      throw new ConflictError('Un utilisateur avec cet email existe déjà');
-    }
-
-    const hashedPassword = await bcrypt.hash(password, 12);
-    const user = await User.create({
-      nom, prenom, email, password: hashedPassword,
-      role, poste, telephone
-    });
-
-    logger.info('Nouvel utilisateur enregistré', {
-      userId: user.id,
-      email: user.email,
-      role: user.role
-    });
-
-    const token = jwt.sign(
-      { id: user.id, email: user.email, role: user.role },
-      JWT_SECRET,
-      { expiresIn: JWT_EXPIRES_IN, issuer: JWT_ISSUER, audience: JWT_AUDIENCE }
-    );
-
-    res.status(201).json({
-      success: true,
-      message: 'Inscription réussie',
-      data: {
-        user: {
-          id: user.id,
-          nom, prenom, email, role, poste, telephone,
-          createdAt: user.createdAt
-        },
-        token
-      }
-    });
-  })
-);
+// Hash factice public : il égalise le coût de vérification lorsque l'adresse n'existe pas.
+const DUMMY_PASSWORD_HASH = '$2a$10$qE62Uc9g2uYhs84eX3ipkeLOufJ9brFxsEIvILf3zz4Okp2dvbneW';
 
 /**
  * @route POST /api/auth/login
@@ -73,34 +29,37 @@ router.post('/register',
  * @access Public
  */
 router.post('/login',
+  loginIpLimiter,
   validators.validateLogin,
-  catchAsync(async (req, res, next) => {
+  loginAccountLimiter,
+  loginProgressiveDelay,
+  catchAsync(async (req, res) => {
     const { email, password } = req.body;
 
     const user = await User.findOne({
       where: { email },
-      attributes: ['id', 'nom', 'prenom', 'email', 'password', 'role', 'poste', 'telephone', 'actif']
+      attributes: ['id', 'nom', 'prenom', 'email', 'password', 'role', 'poste', 'telephone', 'actif', 'session_version']
     });
 
-    if (!user || !(await bcrypt.compare(password, user.password))) {
+    const passwordMatches = await compareLoginPassword(password, user?.password || DUMMY_PASSWORD_HASH);
+    if (!user || !passwordMatches || !user.actif) {
+      await register(req, user, null);
       throw new AppError('Email ou mot de passe incorrect', 401, 'INVALID_CREDENTIALS');
     }
 
-    if (!user.actif) {
-      throw new AppError('Compte désactivé. Contactez un administrateur.', 403, 'ACCOUNT_DISABLED');
-    }
 
-    logger.info('Connexion utilisateur réussie', {
-      userId: user.id,
-      email: user.email,
-      ip: req.ip
-    });
 
     const token = jwt.sign(
-      { id: user.id, email: user.email, role: user.role },
-      JWT_SECRET,
-      { expiresIn: JWT_EXPIRES_IN, issuer: JWT_ISSUER, audience: JWT_AUDIENCE }
+      { id: user.id, email: user.email, role: user.role, sv: user.session_version || 0 },
+      getJwtSecret(),
+      getJwtSignOptions(user.id)
     );
+
+    if (!await register(req, user, token)) {
+      throw new AppError('Veuillez vous reconnecter.', 401, 'INVALID_SESSION');
+    }
+    logger.info('Connexion utilisateur réussie', { userId: user.id, role: user.role });
+    setSessionCookies(res, token);
 
     res.json({
       success: true,
@@ -114,11 +73,120 @@ router.post('/login',
           role: user.role,
           poste: user.poste,
           telephone: user.telephone
-        },
-        token
+        }
       }
     });
   })
 );
+
+router.post('/logout', async (req, res) => {
+  clearSessionCookies(res);
+  try {
+    await endSession(req);
+  } catch (error) {
+    logger.error('Fin de session non enregistrée', error);
+    return res.status(503).json({ error: 'Fermeture locale effectuée, serveur indisponible.' });
+  }
+  return res.json({ success: true, message: 'Déconnexion réussie' });
+});
+
+router.post('/session/presence', authMiddleware, validators.validateEmptyAction, (_req, res) => res.sendStatus(204));
+
+router.put('/profile/password',
+  authMiddleware,
+  validators.validatePasswordChange,
+  catchAsync(async (req, res) => {
+    const { oldPassword, newPassword } = req.body;
+    const transaction = await sequelize.transaction();
+
+    try {
+      const user = await User.findByPk(req.user.id, {
+        attributes: ['id', 'password', 'session_version'],
+        transaction,
+        lock: transaction.LOCK.UPDATE
+      });
+
+      if (!user) {
+        throw new AppError('Session invalide', 401, 'INVALID_SESSION');
+      }
+
+      const currentPasswordMatches = await bcrypt.compare(oldPassword, user.password);
+      if (!currentPasswordMatches) {
+        throw new AppError('Mot de passe actuel incorrect', 400, 'INVALID_CURRENT_PASSWORD');
+      }
+
+      const reusesCurrentPassword = await bcrypt.compare(newPassword, user.password);
+      if (reusesCurrentPassword) {
+        throw new AppError('Le nouveau mot de passe doit être différent du mot de passe actuel', 400, 'PASSWORD_UNCHANGED');
+      }
+
+      user.password = newPassword;
+      user.session_version = Number(user.session_version || 0) + 1;
+      await user.save({ transaction });
+
+      await History.create({
+        user_id: user.id,
+        type: 'SECURITE_COMPTE',
+        action: 'Modification du mot de passe',
+        description: 'Le mot de passe du compte a été modifié et toutes les sessions ont été révoquées.',
+        details: {
+          sessions_revoquees: true,
+          nouvelle_version_session: user.session_version
+        }
+      }, { transaction });
+
+      await transaction.commit();
+      return res.json({
+        success: true,
+        message: 'Mot de passe modifié. Veuillez vous reconnecter.',
+        session_revoked: true
+      });
+    } catch (error) {
+      if (!transaction.finished) await transaction.rollback();
+      throw error;
+    }
+  })
+);
+
+router.put('/profile', authMiddleware, validators.validateProfileUpdate, catchAsync(async (req, res) => {
+  const transaction = await sequelize.transaction();
+  try {
+    const user = await User.findByPk(req.user.id, { transaction, lock: transaction.LOCK.UPDATE });
+    if (!user) throw new AppError('Session invalide', 401, 'INVALID_SESSION');
+    const fields = ['nom', 'prenom', 'telephone'].filter(field => req.body[field] !== undefined);
+    for (const field of fields) user[field] = req.body[field];
+    await user.save({ transaction });
+    await History.create({
+      user_id: user.id,
+      type: 'UTILISATEUR',
+      action: 'Modification de son profil',
+      description: 'Les informations personnelles du compte ont été mises à jour.',
+      details: { champs_modifies: fields }
+    }, { transaction });
+    await transaction.commit();
+    return res.json({ success: true, data: {
+      id: user.id, nom: user.nom, prenom: user.prenom, email: user.email,
+      role: user.role, poste: user.poste, telephone: user.telephone
+    } });
+  } catch (error) {
+    if (!transaction.finished) await transaction.rollback();
+    throw error;
+  }
+}));
+
+router.get('/profile', authMiddleware, (req, res) => {
+  return res.json({
+    success: true,
+    data: {
+      id: req.user.id,
+      nom: req.user.nom,
+      prenom: req.user.prenom,
+      email: req.user.email,
+      role: req.user.role,
+      poste: req.user.poste,
+      telephone: req.user.telephone
+    }
+  });
+});
 
 module.exports = router;

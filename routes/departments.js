@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { validators } = require('../middleware/validation');
 const authMiddleware = require('../middlewares/authMiddleware');
 const verifyRole = require('../middlewares/verifyRole');
 const { Department, Reservation, User } = require('../models');
@@ -23,7 +24,7 @@ router.get('/', authMiddleware, async (req, res) => {
 });
 
 // POST /api/departments - créer un département
-router.post('/', authMiddleware, verifyRole(["admin"]), async (req, res) => {
+router.post('/', authMiddleware, verifyRole(["admin"]), validators.validateDepartmentCreate, async (req, res) => {
   try {
     const { name, description, slug, responsable_id } = req.body;
     if (!name || !name.trim()) {
@@ -38,24 +39,23 @@ router.post('/', authMiddleware, verifyRole(["admin"]), async (req, res) => {
         responsable_id: responsable_id ?? null,
       }
     });
-    // if existed but fields different, ensure they are updated
     if (!created) {
-      const needsUpdate = (description && dep.description !== description) || (slug && dep.slug !== slug) || (typeof responsable_id !== 'undefined' && dep.responsable_id !== responsable_id);
-      if (needsUpdate) {
-        await dep.update({ description: description ?? dep.description, slug: slug ?? dep.slug, responsable_id: responsable_id ?? dep.responsable_id });
-      }
+      return res.status(409).json({ error: 'Un département avec ce nom existe déjà' });
     }
     // Re-fetch with responsable included
     const result = await Department.findByPk(dep.id, { include: [{ model: User, as: 'responsable', attributes: ['id', 'prenom', 'nom', 'email'] }] });
     return res.status(created ? 201 : 200).json({ data: result, created });
   } catch (error) {
+    if (error.name === 'SequelizeUniqueConstraintError') {
+      return res.status(409).json({ error: 'Un département avec ce nom ou cet identifiant existe déjà' });
+    }
     console.error('Erreur POST /api/departments:', error);
     return res.status(500).json({ error: 'Erreur serveur' });
   }
 });
 
 // PUT /api/departments/:id - mettre à jour un département
-router.put('/:id', authMiddleware, verifyRole(["admin"]), async (req, res) => {
+router.put('/:id', authMiddleware, verifyRole(["admin"]), validators.validateId, validators.validateDepartmentUpdate, async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const { name, description, slug, responsable_id } = req.body;
@@ -71,17 +71,24 @@ router.put('/:id', authMiddleware, verifyRole(["admin"]), async (req, res) => {
     if (existing && existing.id !== id) {
       return res.status(409).json({ error: 'Un département avec ce nom existe déjà' });
     }
-    await dep.update({ name: name.trim(), description: description ?? dep.description, slug: slug ?? dep.slug, responsable_id: typeof responsable_id !== 'undefined' ? (responsable_id === '' ? null : responsable_id) : dep.responsable_id });
+    const changes = { name: name.trim() };
+    if (description !== undefined) changes.description = description;
+    if (slug !== undefined) changes.slug = slug || null;
+    if (responsable_id !== undefined) changes.responsable_id = responsable_id;
+    await dep.update(changes);
     const updated = await Department.findByPk(dep.id, { include: [{ model: User, as: 'responsable', attributes: ['id', 'prenom', 'nom', 'email'] }] });
     return res.json({ data: updated });
   } catch (error) {
+    if (error.name === 'SequelizeUniqueConstraintError') {
+      return res.status(409).json({ error: 'Un département avec ce nom ou cet identifiant existe déjà' });
+    }
     console.error('Erreur PUT /api/departments/:id:', error);
     return res.status(500).json({ error: 'Erreur serveur' });
   }
 });
 
 // DELETE /api/departments/:id - supprimer un département (si non utilisé)
-router.delete('/:id', authMiddleware, verifyRole(["admin"]), async (req, res) => {
+router.delete('/:id', authMiddleware, verifyRole(["admin"]), validators.validateId, async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const dep = await Department.findByPk(id);

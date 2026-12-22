@@ -15,12 +15,15 @@ module.exports = {
   ],
   rules: {
     'no-console': 'off', // Allow console in Node.js backend
-    'no-unused-vars': ['warn', { argsIgnorePattern: '^_' }],
+    'no-unused-vars': ['error', { argsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
   },
 ignorePatterns: [
   'node_modules/',
   'dist/',
   'coverage/',
+  'routes/*temp*.js',
+  'routes/*.backup',
+  'routes/*.BAK',
   '*.config.js',
   'data/',
   '**/*.sock'

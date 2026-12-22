@@ -12,7 +12,7 @@ const config = {
     host: process.env.DB_HOST || 'localhost',
     port: process.env.DB_PORT || 3306,
     dialect: 'mysql',
-    logging: console.log, // Afficher les requêtes SQL en développement
+    logging: false,
     pool: {
       max: 5,
       min: 0,
@@ -44,20 +44,12 @@ const config = {
   },
   
   production: (() => {
-    const mysqlUrl = process.env.MYSQL_URL || process.env.DATABASE_URL;
+    // Accepte une URL MySQL fournie par le serveur ou des variables individuelles.
+    const databaseUrl = process.env.DATABASE_URL;
     
-    console.log("🔍 DATABASE CONFIG: mysqlUrl =", mysqlUrl ? mysqlUrl.substring(0, 40) + "..." : "NON DÉFINI");
-    
-    if (mysqlUrl) {
-      // Parser l'URL MySQL
+    if (databaseUrl) {
       try {
-        const url = new URL(mysqlUrl);
-        console.log("🔍 MYSQL_URL parsé:", {
-          host: url.hostname,
-          port: url.port || "3306",
-          user: url.username,
-          database: url.pathname.slice(1)
-        });
+        const url = new URL(databaseUrl);
         return {
           username: url.username,
           password: decodeURIComponent(url.password),
@@ -65,7 +57,7 @@ const config = {
           host: url.hostname,
           port: parseInt(url.port) || 3306,
           dialect: 'mysql',
-          logging: console.log, // Activer les logs SQL pour debug
+          logging: false,
           pool: {
             max: 20,
             min: 5,
@@ -78,22 +70,15 @@ const config = {
             freezeTableName: true
           }
         };
-      } catch (e) {
-        console.error("❌ Erreur parsing MYSQL_URL:", e.message);
+      } catch (_error) {
+        console.error("❌ Configuration de base de données invalide");
       }
     }
     
-    // Fallback aux variables individuelles
-    console.log("🔍 DEBUG DB Variables:", {
-      DB_HOST: process.env.DB_HOST,
-      DB_PORT: process.env.DB_PORT,
-      DB_USERNAME: process.env.DB_USERNAME,
-      DB_NAME: process.env.DB_NAME,
-      DB_PASSWORD: process.env.DB_PASSWORD ? "****" : "NON DÉFINI"
-    });
+    // Configuration recommandée pour le serveur Windows interne du PAL.
     return {
-      username: process.env.DB_USERNAME || 'root',
-      password: process.env.DB_PASSWORD || '',
+      username: process.env.DB_USERNAME,
+      password: process.env.DB_PASSWORD,
       database: process.env.DB_NAME,
       host: process.env.DB_HOST,
       port: parseInt(process.env.DB_PORT) || 3306,

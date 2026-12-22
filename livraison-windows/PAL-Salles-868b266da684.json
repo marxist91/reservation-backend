@@ -1,0 +1,363 @@
+{
+  "sha256": "868b266da6848dd2a938acf01deb55abc3f8eec593f1c280960f52da514c57a1",
+  "node": "v24.24.0",
+  "debut": "2026-12-22T13:02:29.699Z",
+  "controles": [
+    "32 migrations appliquées",
+    "API disponible et base prête",
+    "Connexion admin",
+    "Création des comptes et attribution des rôles par l’admin",
+    "Connexion user",
+    "Connexion responsable",
+    "Séparation des droits sur comptes, sessions, santé et statistiques",
+    "Trois demandes du département, invisibles au public avant validation",
+    "Validation hors affectation, refus motivé, annulation et calendrier public",
+    "Agenda des trois profils et département organisateur",
+    "Signalement, résolution par l’admin, ouverture de la réponse depuis la notification du demandeur",
+    "Actions de réservation attribuées aux trois sessions",
+    "42 ouvertures de pages à 1440 et 375 px",
+    "Connexion responsable",
+    "Révocation d’une des deux sessions du responsable, maintien de la seconde, déconnexions et session admin conservée"
+  ],
+  "pages": [
+    {
+      "role": "user",
+      "route": "/dashboard",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/dashboard",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/dashboard",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/rooms",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "user",
+      "route": "/rooms",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/rooms",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/reservations",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "user",
+      "route": "/reservations",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/reservations",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/calendar",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "user",
+      "route": "/calendar",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/calendar",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/notifications",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/notifications",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "user",
+      "route": "/notifications",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/history",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/history",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "user",
+      "route": "/history",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/my-tickets",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/my-tickets",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "user",
+      "route": "/my-tickets",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/profile",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/profile",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "user",
+      "route": "/profile",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/admin",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/admin/reservations",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/reservations",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/admin/notifications",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/notifications",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/admin/history",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/history",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "responsable",
+      "route": "/admin/statistics",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/statistics",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/users",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/rooms",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/departments",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/access",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/settings",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/settings/maintenance",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/health",
+      "largeurs": [
+        1440,
+        375
+      ]
+    },
+    {
+      "role": "admin",
+      "route": "/admin/support",
+      "largeurs": [
+        1440,
+        375
+      ]
+    }
+  ],
+  "nettoyage": true,
+  "chromium": "149.0.7827.55",
+  "fin": "2026-12-22T13:03:23.410Z"
+}

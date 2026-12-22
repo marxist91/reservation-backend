@@ -1,4 +1,4 @@
-# <!-- # 🔧 GUIDE DE RÉINITIALISATION - SUPPRESSION DES PRIX -->
+# Guide historique de réinitialisation
 
 ## ⚠️ PROBLÈME ACTUEL
 Les migrations échouent car certaines colonnes existent déjà. Les terminaux VS Code sont bloqués.
@@ -48,7 +48,6 @@ $response = Invoke-RestMethod -Uri "http://localhost:3000/api/login" -Method POS
 $global:token = $response.data.token
 Write-Host "✅ Connecté en tant que $($response.data.user.prenom) $($response.data.user.nom)"
 
-# <!-- # Lister les salles (SANS PRIX) -->
 $headers = @{ Authorization = "Bearer $global:token" }
 $rooms = Invoke-RestMethod -Uri "http://localhost:3000/api/rooms" -Method GET -Headers $headers
 $rooms | Select-Object id, nom, capacite, statut | Format-Table
@@ -58,9 +57,6 @@ $rooms | Select-Object id, nom, capacite, statut | Format-Table
 
 ## 📋 RÉSULTAT ATTENDU
 
-# <!-- ### Base de données sans prix -->
-- ❌ Colonne `prix_heure` supprimée de `rooms`
-- ❌ Colonne `prix_total` supprimée de `reservations`
 
 ### 4 salles du Port Autonome
 1. **Salle Administration Générale** - 30 personnes
@@ -73,7 +69,6 @@ $rooms | Select-Object id, nom, capacite, statut | Format-Table
 
 ### 8 réservations d'exemple
 - Statuts variés (validée, en_attente, confirmée, annulée, terminée, rejetée)
-- <!-- **AUCUN PRIX** nulle part -->
 
 ---
 
@@ -98,7 +93,6 @@ Double-cliquer sur `reset-db.bat` dans l'explorateur Windows.
 
 ## ✅ VÉRIFICATION FINALE
 
-Une fois le serveur démarré, les salles devraient s'afficher **SANS** champ `prix_heure` :
 
 ```json
 {
@@ -112,7 +106,6 @@ Une fois le serveur démarré, les salles devraient s'afficher **SANS** champ `p
   "superficie": 80.00,
   "responsable_id": 19,
   "statut": "disponible"
-  // ❌ PAS DE prix_heure !
 }
 ```
 

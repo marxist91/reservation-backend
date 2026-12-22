@@ -1,14 +1,16 @@
 const express = require("express");
 const router = express.Router();
-const auth = require('../middleware/auth'); // Middleware d'authentification
-const { Room, Reservation, User,ActionLog } = require("../models");
+const { Room, Reservation, User, Setting } = require("../models");
+const { BLOCKING_RESERVATION_STATUSES, normalizeBookingPolicy, parseLomeDateTime, ReservationIntegrityError, validateBookingWindow } = require("../utils/reservationIntegrity");
 const authMiddleware = require("../middlewares/authMiddleware");
-const autoAudit = require("../middlewares/autoAudit");
 
 const verifyRole = require("../middlewares/verifyRole");
-const { ROLES_ROOM_VIEW, RESERVATION_STATUTS, ROLES_ROOM_UPDATE } = require("../constants/permissions");
+const { ROLES_ROOM_VIEW, RESERVATION_STATUTS } = require("../constants/permissions");
 const { Op } = require("sequelize");
+const { startsDuring, weekDates, dayKey, timeKey, readSlots } = require('../utils/bookingRange');
 const safeResponse = require("../utils/safeResponse");
+const { withDevelopmentDetails } = require('../utils/publicError');
+const { validators } = require('../middleware/validation');
 
 // 📋 Route publique - Liste de toutes les salles (pour page d'accueil)
 router.get("/public", async (req, res) => {
@@ -24,82 +26,99 @@ router.get("/public", async (req, res) => {
     return res.json(rooms);
   } catch (error) {
     console.error("Erreur récupération salles publiques:", error);
-    return res.status(500).json({
-      error: "Erreur serveur",
-      message: error.message
-    });
+    return res.status(500).json(withDevelopmentDetails({ error: "Erreur serveur" }, error));
   }
 });
 
+// Proposer un horaire autorisé, sans promettre une salle libre. La sélection
+// de cette suggestion relance la vérification des chevauchements.
+function suggestBookingWindow(settings, now, requested, requestedStart) {
+  const step = 15 * 60000;
+  const first = (Math.floor(now.getTime() / step) + 1) * step;
+  const last = now.getTime() + settings.max_days_in_advance * 86400000;
+  const preferred = requestedStart.getTime() <= last ? Math.max(first, requestedStart.getTime()) : first;
+  // Privilégier la date demandée, puis les sept jours suivants.
+  for (let offset = 0; offset <= 7; offset++) {
+    const date = new Date(preferred + offset * 86400000).toISOString().slice(0, 10);
+    const candidates = new Set([settings.opening_time, settings.break_end_time,
+      requestedStart.toISOString().slice(11, 16),
+      date === new Date(first).toISOString().slice(0, 10) && new Date(first).toISOString().slice(11, 16)]);
+    const times = [...candidates].filter(Boolean).sort();
+    if (offset === 0) {
+      const target = new Date(preferred).toISOString().slice(11, 16);
+      times.sort((a, b) => Number(a < target) - Number(b < target));
+    }
+    for (const time of times) {
+      const startDateTime = parseLomeDateTime(date, time);
+      if (startDateTime.getTime() < first) continue;
+      for (const duration of new Set([requested, 60, 30])) {
+        const endDateTime = new Date(startDateTime.getTime() + duration * 60000);
+        if (endDateTime.getUTCDate() !== startDateTime.getUTCDate()) continue;
+        try {
+          validateBookingWindow({ startDateTime, endDateTime, settings, now });
+          return { date, time, duration };
+        } catch (error) {
+          if (!(error instanceof ReservationIntegrityError)) throw error;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 // 🕐 GET /rooms/availability - Retourne la disponibilité des salles pour une date/heure donnée
-router.get("/availability", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/availability", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateRoomAvailabilityQuery, async (req, res) => {
   try {
     const { date, time, duration } = req.query;
     
-    // Validation
-    if (!date) {
-      return res.status(400).json({ error: "Le paramètre 'date' (YYYY-MM-DD) est requis" });
-    }
-    
-    // Parsing de l'heure et durée
     const checkTime = time || '00:00';
-    const durationMinutes = parseInt(duration) || 60; // Durée par défaut: 60 min
-    
-    // Construire les timestamps pour le créneau demandé
-    const checkStart = new Date(`${date}T${checkTime}:00`);
+    const durationMinutes = Number(duration) || 60;
+    const checkStart = parseLomeDateTime(date, checkTime);
     const checkEnd = new Date(checkStart.getTime() + durationMinutes * 60000);
-    
-    console.log(`📅 Vérification disponibilité: ${date} ${checkTime} (${durationMinutes}min)`);
-    console.log(`⏰ Créneau demandé: ${checkStart.toISOString()} → ${checkEnd.toISOString()}`);
-    
-    // Récupérer toutes les réservations validées/confirmées qui chevauchent ce créneau
-    // Chevauchement si: (date_debut < checkEnd) ET (date_fin > checkStart)
-    const reservations = await Reservation.findAll({
+    const settings = normalizeBookingPolicy(await Setting.findOne({
+      attributes: ['working_days', 'opening_time', 'closing_time', 'break_start_time', 'break_end_time',
+        'max_booking_duration_hours', 'max_days_in_advance'], raw: true
+    }));
+    const now = new Date();
+    let bookingIssue = null;
+    let suggestion = null;
+    try {
+      if (checkStart.getUTCDate() !== checkEnd.getUTCDate()) {
+        throw new ReservationIntegrityError("Le créneau doit se terminer avant minuit.");
+      }
+      validateBookingWindow({ startDateTime: checkStart, endDateTime: checkEnd, settings, now });
+    } catch (error) {
+      if (!(error instanceof ReservationIntegrityError)) throw error;
+      bookingIssue = error.message;
+      suggestion = suggestBookingWindow(settings, now, durationMinutes, checkStart);
+    }
+
+    // Le calendrier reste limité aux validations. Ici, seule la disponibilité
+    // est transmise, sans motif, statut, horaire ou auteur de la demande.
+    const reservations = bookingIssue ? [] : await Reservation.findAll({
       where: {
         date_debut: { [Op.lt]: checkEnd },
         date_fin: { [Op.gt]: checkStart },
-        statut: { [Op.in]: ['validee', 'confirmee'] }
+        statut: { [Op.in]: BLOCKING_RESERVATION_STATUSES }
       },
-      attributes: ['id', 'room_id', 'date_debut', 'date_fin', 'statut'],
+      attributes: ['room_id', 'date_debut', 'date_fin'],
       raw: true
     });
-    
-    console.log(`🔍 ${reservations.length} réservation(s) trouvée(s)`);
-    reservations.forEach(r => {
-      console.log(`  - Résa #${r.id} Salle ${r.room_id}: ${r.date_debut} → ${r.date_fin} (${r.statut})`);
-    });
-    
-    // Calculer la map d'occupation
-    const occupiedRooms = {};
-    const partiallyOccupied = {};
-    
-    reservations.forEach(r => {
-      const roomId = r.room_id;
-      if (!roomId) return;
-      
-      const resStart = new Date(r.date_debut);
-      const resEnd = new Date(r.date_fin);
-      
-      // Vérifier le type de chevauchement
-      const fullyCovers = (checkStart >= resStart && checkEnd <= resEnd);
-      const overlaps = (checkStart < resEnd && checkEnd > resStart);
-      
-      if (overlaps) {
-        if (fullyCovers) {
-          console.log(`  ❌ Salle ${roomId}: COMPLÈTEMENT OCCUPÉE`);
-          occupiedRooms[roomId] = true;
-        } else {
-          if (!occupiedRooms[roomId]) {
-            console.log(`  ⚠️ Salle ${roomId}: PARTIELLEMENT OCCUPÉE`);
-            partiallyOccupied[roomId] = true;
-          }
-        }
+    const occupiedRooms = new Set();
+    const partiallyOccupied = new Set();
+    for (const reservation of reservations) {
+      const id = reservation.room_id;
+      if (new Date(reservation.date_debut) <= checkStart && new Date(reservation.date_fin) >= checkEnd) {
+        occupiedRooms.add(id);
+        partiallyOccupied.delete(id);
+      } else if (!occupiedRooms.has(id)) {
+        partiallyOccupied.add(id);
       }
-    });
-    
+    }
+
     // Récupérer toutes les salles
     const rooms = await Room.findAll({
-      attributes: ['id', 'nom', 'capacite'],
+      attributes: ['id', 'nom', 'capacite', 'statut'],
       raw: true
     });
     
@@ -108,24 +127,19 @@ router.get("/availability", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (
       id: room.id,
       nom: room.nom,
       capacite: room.capacite,
-      available: !occupiedRooms[room.id] && !partiallyOccupied[room.id],
-      occupied: !!occupiedRooms[room.id],
-      partiallyOccupied: !!partiallyOccupied[room.id]
+      statut: room.statut,
+      available: !bookingIssue && room.statut === 'disponible' && !occupiedRooms.has(room.id) && !partiallyOccupied.has(room.id),
+      occupied: occupiedRooms.has(room.id),
+      partiallyOccupied: partiallyOccupied.has(room.id)
     }));
-    
-    const endHours = checkEnd.getHours().toString().padStart(2, '0');
-    const endMinutes = checkEnd.getMinutes().toString().padStart(2, '0');
-    
-    console.log(`✅ Résumé: ${availability.filter(r => r.available).length} dispo, ${availability.filter(r => r.occupied).length} occupée(s)`);
     
     return res.json({
       date,
       time: checkTime,
       duration: durationMinutes,
-      timeRange: { 
-        start: checkTime, 
-        end: `${endHours}:${endMinutes}` 
-      },
+      bookingIssue,
+      suggestion,
+      timeRange: { start: checkTime, end: checkEnd.toISOString().slice(11, 16) },
       rooms: availability,
       summary: {
         total: rooms.length,
@@ -136,11 +150,9 @@ router.get("/availability", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (
     });
     
   } catch (error) {
+    if (error instanceof ReservationIntegrityError) return res.status(400).json({ error: error.message });
     console.error("Erreur calcul disponibilité salles:", error);
-    return res.status(500).json({
-      error: "Erreur serveur",
-      message: error.message
-    });
+    return res.status(500).json(withDevelopmentDetails({ error: "Erreur serveur" }, error));
   }
 });
 
@@ -163,15 +175,12 @@ router.get("/", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) =>
     return res.json(rooms);
   } catch (error) {
     console.error("Erreur récupération salles:", error);
-    return res.status(500).json({
-      error: "Erreur serveur",
-      message: error.message
-    });
+    return res.status(500).json(withDevelopmentDetails({ error: "Erreur serveur" }, error));
   }
 });
 
 // ➕ Créer une nouvelle salle (admin uniquement)
-router.post("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
+router.post("/", authMiddleware, verifyRole(["admin"]), validators.validateCreateRoom, async (req, res) => {
   try {
     const { nom, description, capacite, equipements, batiment, etage, superficie, responsable_id, statut, image_url } = req.body;
 
@@ -199,10 +208,7 @@ router.post("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
     return res.status(201).json(newRoom);
   } catch (error) {
     console.error("Erreur création salle:", error);
-    return res.status(500).json({
-      error: "Erreur serveur",
-      message: error.message
-    });
+    return res.status(500).json(withDevelopmentDetails({ error: "Erreur serveur" }, error));
   }
 });
 
@@ -243,24 +249,25 @@ router.get("/responsables", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (
 });
 
 // 🔹 Vue planning par salle — toutes les salles
-router.get("/overview", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/overview", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateDateQuery, async (req, res) => {
   const { date } = req.query;
   const dateCible = date || new Date().toISOString().slice(0, 10);
 
   try {
     const rooms = await Room.findAll({
-      order: [["nom", "ASC"]],
+      attributes: ["id", "nom", "capacite"],
+      order: [["nom", "ASC"], [{ model: Reservation, as: "reservations" }, "date_debut", "ASC"]],
       include: {
         model: Reservation,
         as: "reservations",
-        where: { date: dateCible },
+        where: { date_debut: startsDuring(dateCible) },
         required: false,
+        attributes: ["id", "date_debut", "date_fin", "statut"],
         include: {
           model: User,
           as: "utilisateur",
           attributes: ["id", "nom", "email", "role"]
-        },
-        order: [["heure_debut", "ASC"]]
+        }
       }
     });
 
@@ -303,13 +310,13 @@ router.get("/overview", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req,
 });
 
 // 🔹 Vue planning d'une seule salle
-router.get("/:id/planning", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/:id/planning", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateId, validators.validateDateStatusQuery, async (req, res) => {
   const { id } = req.params;
   const { date, statut } = req.query;
 
   try {
     const filtreReservation = { room_id: id };
-    if (date) filtreReservation.date = date;
+    if (date) filtreReservation.date_debut = startsDuring(date);
     if (statut) {
       if (!RESERVATION_STATUTS.includes(statut)) {
         return res.status(400).json({ error: `⛔ Statut invalide. Autorisés : ${RESERVATION_STATUTS.join(", ")}` });
@@ -329,7 +336,7 @@ router.get("/:id/planning", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (
         as: "utilisateur",
         attributes: ["id", "nom", "email"]
       },
-      order: [["heure_debut", "ASC"]]
+      order: [["date_debut", "ASC"]]
     });
 
     return res.json({
@@ -345,42 +352,28 @@ router.get("/:id/planning", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (
 });
 
 // ROUTE DÉPLACÉE : /disponibles doit être avant /:id pour éviter les conflits
-router.get("/disponibles", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/disponibles", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateAvailableRoomsQuery, async (req, res) => {
   const { date, après } = req.query;
   const dateCible = date || new Date().toISOString().slice(0, 10);
   const heureCible = après || "08:00";
 
   try {
-    // 🔍 Toutes les salles
-    const rooms = await Room.findAll({ order: [["nom", "ASC"]] });
-    const sallesDisponibles = [];
-
-    for (const room of rooms) {
-      // 🔍 Vérifie s'il y a une réservation chevauchante après l'heure donnée
-      const blocage = await Reservation.findOne({
-        where: {
-          room_id: room.id,
-          date: dateCible,
-          [Op.or]: [
-            {
-              heure_debut: { [Op.lt]: heureCible },
-              heure_fin: { [Op.gt]: heureCible }
-            },
-            {
-              heure_debut: { [Op.gte]: heureCible }
-            }
-          ]
-        }
-      });
-
-      if (!blocage) {
-        sallesDisponibles.push({
-          id: room.id,
-          nom: room.nom,
-          capacite: room.capacite
-        });
-      }
-    }
+    const rooms = await Room.findAll({
+      attributes: ["id", "nom", "capacite"],
+      order: [["nom", "ASC"]],
+      raw: true
+    });
+    const rows = await Reservation.findAll({
+      attributes: ["room_id"],
+      where: {
+        date_debut: startsDuring(dateCible),
+        date_fin: { [Op.gt]: parseLomeDateTime(dateCible, heureCible) }
+      },
+      group: ["room_id"],
+      raw: true
+    });
+    const busy = new Set(rows.map(r => r.room_id));
+    const sallesDisponibles = rooms.filter(room => !busy.has(room.id));
 
     return res.json({
       date: dateCible,
@@ -395,10 +388,11 @@ router.get("/disponibles", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (r
 
 router.get("/dashboard", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
   const dateCible = new Date().toISOString().slice(0, 10);
-  const heureActuelle = new Date().toTimeString().slice(0, 5);
+  const heureActuelle = timeKey(new Date());
 
   try {
     const rooms = await Room.findAll({
+      attributes: ["id", "nom", "capacite"],
       include: {
         model: User,
         as: "responsable",
@@ -407,43 +401,29 @@ router.get("/dashboard", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req
       order: [["nom", "ASC"]]
     });
 
-    const tableauDashboard = [];
-
-    for (const room of rooms) {
-      const reservations = await Reservation.findAll({
-        where: {
-          room_id: room.id,
-          date: dateCible
-        },
-        include: {
-          model: User,
-          as: "utilisateur",
-          attributes: ["id", "nom", "email"]
-        },
-        order: [["heure_debut", "ASC"]]
-      });
-
-      const occupée = reservations.length > 0;
-
-      let créneau_libre = "06:00";
-      for (const r of reservations) {
-        if (r.heure_fin > heureActuelle) {
-          créneau_libre = r.heure_fin;
-          break;
-        }
+    const rows = await readSlots(Reservation, dateCible);
+    const byRoom = new Map();
+    for (const row of rows) {
+      const summary = byRoom.get(row.room_id) || { count: 0, next: null };
+      summary.count++;
+      if (timeKey(row.date_fin) > heureActuelle && (!summary.next || row.date_debut < summary.next.date_debut)) {
+        summary.next = row;
       }
-
-      tableauDashboard.push({
+      byRoom.set(row.room_id, summary);
+    }
+    const tableauDashboard = rooms.map(room => {
+      const summary = byRoom.get(room.id);
+      return {
         id: room.id,
         nom: room.nom,
         capacite: room.capacite,
         responsable: room.responsable ?? null,
         date: dateCible,
-        reservations_du_jour: reservations.length,
-        occupée,
-        créneau_libre
-      });
-    }
+        reservations_du_jour: summary?.count ?? 0,
+        occupée: Boolean(summary),
+        créneau_libre: summary?.next ? timeKey(summary.next.date_fin) : "06:00"
+      };
+    });
 
     return res.json(tableauDashboard);
   } catch (error) {
@@ -452,7 +432,7 @@ router.get("/dashboard", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req
   }
 });
 
-router.put( "/update/:roomId", authMiddleware, verifyRole(["admin"]), // admin uniquement
+router.put( "/update/:roomId", authMiddleware, verifyRole(["admin"]), validators.validateRoomId, validators.validateUpdateRoom, // admin uniquement
   async (req, res) => {
     try {
       const { roomId } = req.params;
@@ -462,7 +442,7 @@ router.put( "/update/:roomId", authMiddleware, verifyRole(["admin"]), // admin u
         return res.status(404).json({ error: "📛 Salle introuvable" });
       }
 
-      const { nom, capacite, responsable_id, description, statut, batiment, etage, superficie, equipements } = req.body;
+      const { nom, capacite, responsable_id, description, statut, batiment, etage, superficie, equipements, image_url } = req.body;
       
       // Mettre à jour tous les champs fournis
       if (nom !== undefined) salle.nom = nom;
@@ -474,6 +454,7 @@ router.put( "/update/:roomId", authMiddleware, verifyRole(["admin"]), // admin u
       if (etage !== undefined) salle.etage = etage;
       if (superficie !== undefined) salle.superficie = superficie;
       if (equipements !== undefined) salle.equipements = equipements;
+      if (image_url !== undefined) salle.image_url = image_url || null;
 
       await salle.save();
 
@@ -487,24 +468,18 @@ router.put( "/update/:roomId", authMiddleware, verifyRole(["admin"]), // admin u
 
 
 
-router.get("/stats", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/stats", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateDateQuery, async (req, res) => {
   const { date } = req.query;
   const dateCible = date || new Date().toISOString().slice(0, 10);
 
   try {
-    const totalSalles = await Room.count();
-
-    // 📦 Récupère toutes les IDs de salles occupées ce jour-là
-    const reservations = await Reservation.findAll({
-      where: { date: dateCible },
-      attributes: ["room_id"]
+    const occupées = await Reservation.count({
+      distinct: true,
+      col: "room_id",
+      where: { date_debut: startsDuring(dateCible) }
     });
-
-    const idsOccupés = [...new Set(reservations.map(r => r.room_id))];
-    const occupées = idsOccupés.length;
-    const libres = totalSalles - occupées;
-
     const roomsAvecResponsable = await Room.findAll({
+      attributes: ["id"],
       include: {
         model: User,
         as: "responsable",
@@ -512,6 +487,8 @@ router.get("/stats", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, re
       }
     });
 
+    const totalSalles = roomsAvecResponsable.length;
+    const libres = totalSalles - occupées;
     const répartition = {};
     for (const room of roomsAvecResponsable) {
       const role = room.responsable?.role;
@@ -533,7 +510,7 @@ router.get("/stats", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, re
   }
 });
 
-router.get("/stats/by-hour", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/stats/by-hour", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateDateQuery, async (req, res) => {
   const { date } = req.query;
   const dateCible = date || new Date().toISOString().slice(0, 10);
 
@@ -545,23 +522,16 @@ router.get("/stats/by-hour", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async 
 
   try {
     const résultats = {};
-
+    const rows = await readSlots(Reservation, dateCible);
     for (const [tranche, { start, end }] of Object.entries(tranches)) {
-      const reservations = await Reservation.findAll({
-        where: {
-          date: dateCible,
-          [Op.or]: [
-            { heure_debut: { [Op.between]: [start, end] } },
-            { heure_fin: { [Op.between]: [start, end] } }
-          ]
-        },
-        attributes: ["room_id"]
-      });
-
-      const sallesOccupées = [...new Set(reservations.map(r => r.room_id))];
-      résultats[tranche] = {
-        salles_occupées: sallesOccupées.length
-      };
+      const inRange = time => start <= time && time <= end;
+      const occupied = new Set();
+      for (const row of rows) {
+        if (inRange(timeKey(row.date_debut)) || inRange(timeKey(row.date_fin))) {
+          occupied.add(row.room_id);
+        }
+      }
+      résultats[tranche] = { salles_occupées: occupied.size };
     }
 
     const totalSalles = await Room.count();
@@ -613,32 +583,17 @@ router.get("/stats/roles", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (r
 });
 
 router.get("/stats/semaine", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
-  const aujourdHui = new Date();
-  const stats = [];
-
   try {
+    const dates = weekDates();
     const totalSalles = await Room.count();
-
-    for (let i = 0; i < 7; i++) {
-      const d = new Date(aujourdHui);
-      d.setDate(aujourdHui.getDate() + i);
-      const dateStr = d.toISOString().slice(0, 10);
-
-      const reservations = await Reservation.findAll({
-        where: { date: dateStr },
-        attributes: ["room_id"]
-      });
-
-      const idsOccupés = [...new Set(reservations.map(r => r.room_id))];
-      const occupées = idsOccupés.length;
-      const libres = totalSalles - occupées;
-
-      stats.push({
-        date: dateStr,
-        salles_occupées: occupées,
-        salles_libres: libres
-      });
-    }
+    const rows = await readSlots(Reservation, dates[0], dates.length);
+    const busy = new Map(dates.map(date => [date, new Set()]));
+    for (const row of rows) busy.get(dayKey(row.date_debut)).add(row.room_id);
+    const stats = dates.map(date => ({
+      date,
+      salles_occupées: busy.get(date).size,
+      salles_libres: totalSalles - busy.get(date).size
+    }));
 
     return res.json({ total_salles: totalSalles, semaine: stats });
   } catch (error) {
@@ -648,7 +603,7 @@ router.get("/stats/semaine", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async 
 });
 
 
-router.delete("/delete/:roomId",authMiddleware,autoAudit({ action: "DELETE_ROOM", cibleType: "Room" }),verifyRole("admin"),async (req, res) => {
+router.delete("/delete/:roomId", authMiddleware, verifyRole("admin"), validators.validateRoomId, async (req, res) => {
     try {
       const { roomId } = req.params;
       const salle = await Room.findByPk(roomId);
@@ -661,7 +616,7 @@ router.delete("/delete/:roomId",authMiddleware,autoAudit({ action: "DELETE_ROOM"
 
       await salle.destroy();
 
-      return res.json({ success: true, deletedId: roomId }); // ✅ intercepté par autoAudit
+      return res.json({ success: true, deletedId: roomId });
     } catch (error) {
       console.error("❌ Erreur DELETE /rooms/delete/:id :", error);
       res.status(500).json({ error: "Impossible de supprimer la salle" });
@@ -669,14 +624,15 @@ router.delete("/delete/:roomId",authMiddleware,autoAudit({ action: "DELETE_ROOM"
   }
 );
 // ROUTE DÉPLACÉE EN DERNIER : /:id doit être après toutes les routes spécifiques
-router.get("/:id", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/:id", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateId, validators.validateDateQuery, async (req, res) => {
   const { id } = req.params;
   const { date } = req.query;
   const dateCible = date || new Date().toISOString().slice(0, 10);
-  const heureActuelle = new Date().toTimeString().slice(0, 5); // "HH:MM"
+  const heureActuelle = timeKey(new Date()); // "HH:MM"
 
   try {
     const room = await Room.findByPk(id, {
+      attributes: ["id", "nom", "capacite"],
       include: {
         model: User,
         as: "responsable",
@@ -689,16 +645,17 @@ router.get("/:id", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res)
     }
 
     const reservations = await Reservation.findAll({
+      attributes: ["id", "date_debut", "date_fin"],
       where: {
         room_id: id,
-        date: dateCible
+        date_debut: startsDuring(dateCible)
       },
       include: {
         model: User,
         as: "utilisateur",
         attributes: ["id", "nom", "email"]
       },
-      order: [["heure_debut", "ASC"]]
+      order: [["date_debut", "ASC"]]
     });
 
     // 🔍 Liste unique des utilisateurs du jour

@@ -1,4 +1,5 @@
 // middleware/errorHandler.js
+const logger = require('../helpers/logger');
 
 // Classes d'erreurs personnalisées
 class AppError extends Error {
@@ -49,7 +50,7 @@ const handleSequelizeError = (err) => {
   let error;
 
   switch (err.name) {
-    case 'SequelizeValidationError':
+    case 'SequelizeValidationError': {
       const errors = err.errors.map(e => ({
         field: e.path,
         message: e.message,
@@ -57,11 +58,13 @@ const handleSequelizeError = (err) => {
       }));
       error = new ValidationError('Validation failed', errors);
       break;
+    }
 
-    case 'SequelizeUniqueConstraintError':
+    case 'SequelizeUniqueConstraintError': {
       const field = err.errors[0].path;
       error = new ConflictError(`${field} already exists`);
       break;
+    }
 
     case 'SequelizeForeignKeyConstraintError':
       error = new AppError('Referenced resource does not exist', 400, 'FOREIGN_KEY_ERROR');
@@ -139,19 +142,12 @@ const sendErrorProd = (err, res) => {
 };
 
 // Middleware principal de gestion d'erreurs
-const globalErrorHandler = (err, req, res, next) => {
+const globalErrorHandler = (err, req, res, _next) => {
   err.statusCode = err.statusCode || 500;
   err.status = err.status || 'error';
 
   // Log de l'erreur
-  console.error(`Error ${err.statusCode}: ${err.message}`, {
-    url: req.originalUrl,
-    method: req.method,
-    ip: req.ip,
-    userAgent: req.get('User-Agent'),
-    userId: req.user?.id,
-    stack: err.stack
-  });
+  logger.error(`Erreur HTTP ${err.statusCode}`, err);
 
   let error = { ...err };
   error.message = err.message;
@@ -192,7 +188,7 @@ const notFound = (req, res, next) => {
 };
 
 // Gestionnaire pour les promesses rejetées non capturées
-process.on('unhandledRejection', (err, promise) => {
+process.on('unhandledRejection', (err, _promise) => {
   console.error('UNHANDLED PROMISE REJECTION! 💥 Shutting down...', {
     error: err.message,
     stack: err.stack

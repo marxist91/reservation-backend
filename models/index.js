@@ -5,7 +5,7 @@ const path = require('path');
 const Sequelize = require('sequelize');
 const basename = path.basename(__filename);
 const env = process.env.NODE_ENV || 'development';
-const config = require(__dirname + '/../config/config.json')[env];
+const config = require(__dirname + '/../config/sequelize-cli.cjs')[env];
 const db = {};
 
 let sequelize;
@@ -68,7 +68,7 @@ Object.keys(db).forEach(modelName => {
 });
 
 // Vérifier que tous les modèles nécessaires sont présents avant les associations
-const requiredModels = ['User', 'Room', 'Reservation', 'AuditLog'];
+const requiredModels = ['User', 'Room', 'Reservation', 'AuditLog', 'AccessSession'];
 const missingModels = requiredModels.filter(modelName => !db[modelName]);
 
 if (missingModels.length > 0) {

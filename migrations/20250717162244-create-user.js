@@ -2,7 +2,7 @@
 /** @type {import('sequelize-cli').Migration} */
 module.exports = {
   async up(queryInterface, Sequelize) {
-    await queryInterface.createTable('Users', {
+    await queryInterface.createTable('users', {
       id: {
         allowNull: false,
         autoIncrement: true,
@@ -56,6 +56,6 @@ module.exports = {
       'DROP TYPE IF EXISTS "enum_Users_role";'
     );
 
-    await queryInterface.dropTable('Users');
+    await queryInterface.dropTable('users');
   }
 };

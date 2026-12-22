@@ -3,6 +3,7 @@ const { Sequelize } = require('sequelize');
 const { AuditLog, User, Room, Reservation } = require('../models'); // ✅ Tous disponibles
 const { Op } = require('sequelize');
 const { verifyToken: authMiddleware, verifyAdmin } = require('../middlewares/auth');
+const { validators } = require('../middleware/validation');
 
 const router = express.Router();
 // ==========================================
@@ -10,7 +11,7 @@ const router = express.Router();
 // ==========================================
 console.log('📋 Modèles disponibles:', Object.keys(require('../models')));
 // GET /api/audit - Récupérer tous les logs d'audit (ADMIN seulement)
-router.get('/', authMiddleware, verifyAdmin, async (req, res) => {
+router.get('/', authMiddleware, verifyAdmin, validators.validateAuditListQuery, async (req, res) => {
   try {
     const { 
       limit = 50,    // ✅ Limite par défaut
@@ -20,13 +21,12 @@ router.get('/', authMiddleware, verifyAdmin, async (req, res) => {
     
     console.log('📋 Récupération des logs d\'audit...', { limit, offset, recent });
 
-    // ✅ Validation des paramètres
-    const limitInt = Math.min(parseInt(limit) || 50, 1000); // Max 1000
-    const offsetInt = parseInt(offset) || 0;
+    const limitInt = limit;
+    const offsetInt = offset;
 
     // ✅ Construction de la clause WHERE pour les logs récents
     let whereClause = {};
-    if (recent === 'true') {
+    if (recent) {
       // Logs des 7 derniers jours
       whereClause.created_at = {
         [Op.gte]: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
@@ -66,7 +66,7 @@ router.get('/', authMiddleware, verifyAdmin, async (req, res) => {
       summary: {
         total_logs_in_system: totalLogs,
         logs_last_24h: recentLogs,
-        showing_recent_only: recent === 'true'
+        showing_recent_only: recent
       },
       results: {
         total_matching: result.count,
@@ -95,7 +95,7 @@ router.get('/', authMiddleware, verifyAdmin, async (req, res) => {
 });
 
 // GET /api/audit/filter - Filtrer les logs d'audit
-router.get('/filter', authMiddleware, verifyAdmin, async (req, res) => {
+router.get('/filter', authMiddleware, verifyAdmin, validators.validateAuditFilterQuery, async (req, res) => {
   try {
     const { 
       action, 
@@ -128,57 +128,24 @@ router.get('/filter', authMiddleware, verifyAdmin, async (req, res) => {
       }
     }
 
-    // Filtre par utilisateur avec validation
+    // Filtre par utilisateur
     if (userId) {
-      const userIdInt = parseInt(userId);
-      if (isNaN(userIdInt)) {
-        return res.status(400).json({
-          success: false,
-          message: 'userId doit être un nombre valide'
-        });
-      }
-      whereClause.user_id = userIdInt;
+      whereClause.user_id = userId;
     }
 
     // ✅ Filtre par dates avec validation
     if (startDate || endDate) {
       whereClause.created_at = {};
       
-      if (startDate) {
-        const start = new Date(startDate);
-        if (isNaN(start.getTime())) {
-          return res.status(400).json({
-            success: false,
-            message: 'startDate format invalide (utilisez YYYY-MM-DD)'
-          });
-        }
-        whereClause.created_at[Op.gte] = start;
-      }
+      if (startDate) whereClause.created_at[Op.gte] = new Date(`${startDate}T00:00:00.000Z`);
       
       if (endDate) {
-        const end = new Date(endDate);
-        if (isNaN(end.getTime())) {
-          return res.status(400).json({
-            success: false,
-            message: 'endDate format invalide (utilisez YYYY-MM-DD)'
-          });
-        }
-        // ✅ Fin de journée pour endDate
-        end.setHours(23, 59, 59, 999);
-        whereClause.created_at[Op.lte] = end;
+        whereClause.created_at[Op.lte] = new Date(`${endDate}T23:59:59.999Z`);
       }
     }
 
-    // ✅ Validation des limites
-    const limitInt = parseInt(limit);
-    const offsetInt = parseInt(offset);
-    
-    if (limitInt > 1000) {
-      return res.status(400).json({
-        success: false,
-        message: 'Limite maximum: 1000 enregistrements'
-      });
-    }
+    const limitInt = limit;
+    const offsetInt = offset;
 
     // ✅ Utilisation de findAndCountAll pour la pagination
     const result = await AuditLog.findAndCountAll({
@@ -202,7 +169,7 @@ router.get('/filter', authMiddleware, verifyAdmin, async (req, res) => {
       success: true,
       filters_applied: {
         action,
-        userId: userId ? parseInt(userId) : null,
+        userId: userId || null,
         startDate,
         endDate,
         period: startDate && endDate ? `${startDate} à ${endDate}` : 'Toutes les dates'
@@ -229,7 +196,7 @@ router.get('/filter', authMiddleware, verifyAdmin, async (req, res) => {
 });
 
 // GET /api/audit/stats/summary - Statistiques résumées des logs
-router.get('/stats/summary',authMiddleware,verifyAdmin,async (req, res) => {
+router.get('/stats/summary', authMiddleware, verifyAdmin, validators.validateEmptyQuery, async (req, res) => {
     try {
       console.log('📊 Calcul des statistiques d\'audit...');
       const { Sequelize } = require('sequelize');
@@ -307,31 +274,13 @@ router.get('/stats/summary',authMiddleware,verifyAdmin,async (req, res) => {
  *     description: Récupère tous les logs d'audit pour une entité donnée (user, room, reservation)
  *     tags: [Audit Avancé]
  */
-router.get('/entity/:type/:id', authMiddleware, verifyAdmin, async (req, res) => {
+router.get('/entity/:type/:id', authMiddleware, verifyAdmin, validators.validateAuditEntityParams, validators.validateAuditPaginationQuery, async (req, res) => {
   try {
     const { type, id } = req.params;
-    const limit = parseInt(req.query.limit) || 50;
-    const offset = parseInt(req.query.offset) || 0;
-
-    // ✅ Validation de l'ID
-    const entityId = parseInt(id);
-    if (!entityId || isNaN(entityId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'ID d\'entité invalide'
-      });
-    }
+    const { limit, offset } = req.query;
+    const entityId = id;
 
     console.log(`🔍 Audit entité ${type}:${entityId}...`);
-
-    // Validation du type d'entité
-    const validTypes = ['user', 'room', 'reservation'];
-    if (!validTypes.includes(type)) {
-      return res.status(400).json({
-        success: false,
-        message: `Type d'entité invalide. Types acceptés: ${validTypes.join(', ')}`
-      });
-    }
 
     // ✅ Construction de la condition selon votre structure actuelle
     let whereCondition = {};
@@ -404,7 +353,7 @@ router.get('/entity/:type/:id', authMiddleware, verifyAdmin, async (req, res) =>
           });
           break;
           
-        case 'room':
+        case 'room': {
           // ✅ Import des modèles depuis le haut du fichier si disponible
           const { Room } = require('../models');
           entityInfo = await Room.findByPk(entityId, {
@@ -419,6 +368,7 @@ router.get('/entity/:type/:id', authMiddleware, verifyAdmin, async (req, res) =>
             ]
           });
           break;
+        }
           
         case 'reservation':
           
@@ -483,19 +433,10 @@ router.get('/entity/:type/:id', authMiddleware, verifyAdmin, async (req, res) =>
  *     description: Récupère toutes les actions effectuées par un utilisateur donné
  *     tags: [Audit Avancé]
  */
-router.get('/user-actions/:id', authMiddleware, verifyAdmin, async (req, res) => {
+router.get('/user-actions/:id', authMiddleware, verifyAdmin, validators.validateId, validators.validateAuditPaginationQuery, async (req, res) => {
   try {
-    const userId = parseInt(req.params.id);
-    const limit = parseInt(req.query.limit) || 50;
-    const offset = parseInt(req.query.offset) || 0;
-
-    // ✅ Validation de l'ID
-    if (!userId || isNaN(userId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'ID utilisateur invalide'
-      });
-    }
+    const userId = req.params.id;
+    const { limit, offset } = req.query;
 
     console.log(`🔍 Actions utilisateur ${userId}...`);
 
@@ -601,7 +542,7 @@ router.get('/user-actions/:id', authMiddleware, verifyAdmin, async (req, res) =>
  *     description: Filtrage avancé avec critères multiples et statistiques
  *     tags: [Audit Avancé]
  */
-router.get('/advanced-search', authMiddleware, verifyAdmin, async (req, res) => {
+router.get('/advanced-search', authMiddleware, verifyAdmin, validators.validateAuditAdvancedSearchQuery, async (req, res) => {
   try {
     const {
       start_date,
@@ -623,12 +564,8 @@ router.get('/advanced-search', authMiddleware, verifyAdmin, async (req, res) => 
     // Filtre par date
     if (start_date || end_date) {
       whereConditions.created_at = {}; // ✅ Cohérent avec created_at
-      if (start_date) {
-        whereConditions.created_at[Op.gte] = new Date(start_date);
-      }
-      if (end_date) {
-        whereConditions.created_at[Op.lte] = new Date(end_date);
-      }
+      if (start_date) whereConditions.created_at[Op.gte] = new Date(`${start_date}T00:00:00.000Z`);
+      if (end_date) whereConditions.created_at[Op.lte] = new Date(`${end_date}T23:59:59.999Z`);
     }
 
     // Filtre par type d'action
@@ -642,7 +579,7 @@ router.get('/advanced-search', authMiddleware, verifyAdmin, async (req, res) => 
 
     // Filtre par utilisateur (user_id au lieu d'actor_id)
     if (user_id) {
-      whereConditions.user_id = parseInt(user_id); // ✅ Changé en user_id
+      whereConditions.user_id = user_id;
     }
 
     // Filtre par type d'entité (basé sur les actions)
@@ -669,11 +606,6 @@ router.get('/advanced-search', authMiddleware, verifyAdmin, async (req, res) => 
       }
     }
 
-    // Validation du tri
-    const allowedSortFields = ['created_at', 'action', 'user_id', 'id'];
-    const sortField = allowedSortFields.includes(sort) ? sort : 'created_at';
-    const sortOrder = ['ASC', 'DESC'].includes(order.toUpperCase()) ? order.toUpperCase() : 'DESC';
-
     // Récupération des logs
     const auditLogs = await AuditLog.findAndCountAll({
       where: whereConditions,
@@ -685,9 +617,9 @@ router.get('/advanced-search', authMiddleware, verifyAdmin, async (req, res) => 
           required: false
         }
       ],
-      order: [[sortField, sortOrder]], // ✅ Variables validées
-      limit: parseInt(limit),
-      offset: parseInt(offset)
+      order: [[sort, order]],
+      limit,
+      offset
     });
 
     // Statistiques sur la période filtrée
@@ -718,8 +650,8 @@ router.get('/advanced-search', authMiddleware, verifyAdmin, async (req, res) => 
       results: {
         total_logs: auditLogs.count,
         logs_returned: auditLogs.rows.length,
-        current_page: Math.floor(parseInt(offset) / parseInt(limit)) + 1,
-        total_pages: Math.ceil(auditLogs.count / parseInt(limit))
+        current_page: Math.floor(offset / limit) + 1,
+        total_pages: Math.ceil(auditLogs.count / limit)
       },
       data: auditLogs.rows,
       statistics: {
@@ -739,18 +671,10 @@ router.get('/advanced-search', authMiddleware, verifyAdmin, async (req, res) => 
 });
 
 // GET /api/audit/:id - Récupérer un log d'audit spécifique (CONSERVÉ - placé à la fin pour éviter conflits)
-router.get('/:id', authMiddleware, verifyAdmin, async (req, res) => {
+router.get('/:id', authMiddleware, verifyAdmin, validators.validateId, async (req, res) => {
   try {
     const { id } = req.params;
-    
-    // ✅ Validation de l'ID
-    const auditId = parseInt(id);
-    if (!auditId || isNaN(auditId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'ID de log d\'audit invalide'
-      });
-    }
+    const auditId = id;
     
     console.log('🔍 Recherche du log d\'audit ID:', auditId);
     

@@ -129,21 +129,18 @@ global.testData = {
       date_debut: new Date(Date.now() + 24 * 60 * 60 * 1000), // Demain
       date_fin: new Date(Date.now() + 25 * 60 * 60 * 1000),   // Demain + 1h
       statut: 'confirmee',
-      // prix_total: 50.00,  // commenté par nettoyage
       notes: 'Réservation de test'
     },
     past: {
       date_debut: new Date(Date.now() - 48 * 60 * 60 * 1000), // Il y a 2 jours
       date_fin: new Date(Date.now() - 47 * 60 * 60 * 1000),   // Il y a 2 jours + 1h
       statut: 'terminee',
-      // prix_total: 30.00,  // commenté par nettoyage
       notes: 'Réservation passée'
     },
     pending: {
       date_debut: new Date(Date.now() + 48 * 60 * 60 * 1000), // Dans 2 jours
       date_fin: new Date(Date.now() + 49 * 60 * 60 * 1000),   // Dans 2 jours + 1h
       statut: 'en_attente',
-      // prix_total: 75.00,  // commenté par nettoyage
       notes: 'En attente de confirmation'
     }
   }

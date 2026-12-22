@@ -27,6 +27,12 @@ module.exports = (sequelize, DataTypes) => {
         }
       });
       
+      // Les anciennes traces peuvent contenir l’objet User complet.
+      if (values.cible_type === 'User') {
+        for (const key of ['ancien_etat', 'nouvel_etat']) {
+          values[key] = require('../services/businessAudit').snapshot('User', values[key]);
+        }
+      }
       return values;
     }
   }
@@ -119,7 +125,7 @@ module.exports = (sequelize, DataTypes) => {
   });
 
   // Méthodes statiques
-  AuditLog.logAction = async function(actionData) {
+  AuditLog.logAction = async function(actionData, options = {}) {
     try {
       const {
         action,
@@ -151,7 +157,7 @@ module.exports = (sequelize, DataTypes) => {
         message_erreur
       };
       
-      return await AuditLog.create(logData);
+      return await AuditLog.create(logData, options);
     } catch (error) {
       console.error('❌ Erreur log audit:', error);
       throw error;

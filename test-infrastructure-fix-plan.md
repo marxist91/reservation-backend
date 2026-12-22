@@ -50,7 +50,7 @@
 {
   "development": {
     <!-- "username": "marcel_admin", -->
-    "password": "Reservation2025!",
+    "password": "replace-with-local-db-password",
     "database": "reservation_salles",
     "host": "127.0.0.1",
     "dialect": "mysql"

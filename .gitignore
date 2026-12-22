@@ -4,9 +4,9 @@ npm-debug.log*
 
 # Environment variables - NE JAMAIS COMMIT
 .env
-.env.local
-.env.*.local
-.env.production
+.env.*
+!.env.example
+!.env.*.example
 
 # Logs
 logs/
@@ -37,3 +37,24 @@ uploads/*
 # Temp
 *.tmp
 .cache/
+
+# Local database backups
+backup_local.sql
+notifications_backup.sql
+reservation_salles.sql
+*.sql.gz
+backups/
+
+# Runtime databases and private keys — never version
+data/mysql/
+data/redis/
+*.pem
+*.key
+*.rdb
+*.aof
+
+data/monitor.state
+
+# Archives locales de code retirees des repertoires actifs
+/archive/legacy-code/
+/secrets/

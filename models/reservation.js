@@ -70,7 +70,7 @@ module.exports = (sequelize, DataTypes) => {
       }
     },
     statut: {
-      type: DataTypes.ENUM('en_attente', 'validee', 'confirmee', 'annulee', 'terminee', 'rejetee'),
+      type: DataTypes.ENUM('en_attente', 'validee', 'annulee', 'terminee', 'rejetee'),
       allowNull: false,
       defaultValue: 'en_attente'
     },
@@ -143,7 +143,7 @@ module.exports = (sequelize, DataTypes) => {
         const d = this.getDataValue('date_debut');
         if (!d) return null;
         const date = new Date(d);
-        return date.toTimeString().split(' ')[0].substring(0, 5);
+        return date.toISOString().slice(11, 16);
       }
     },
     heure_fin: {
@@ -152,7 +152,7 @@ module.exports = (sequelize, DataTypes) => {
         const d = this.getDataValue('date_fin');
         if (!d) return null;
         const date = new Date(d);
-        return date.toTimeString().split(' ')[0].substring(0, 5);
+        return date.toISOString().slice(11, 16);
       }
     }
   }, {

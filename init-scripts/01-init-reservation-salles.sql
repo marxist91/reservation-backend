@@ -53,8 +53,6 @@ CREATE INDEX idx_reservations_salle ON reservations(salle_id);
 CREATE INDEX idx_reservations_user ON reservations(user_id);
 
 -- Données de test (optionnel)
--- Price columns and sample inserts removed as project no longer uses pricing
--- INSERTs referencing prix_heure removed
 
 -- Utilisateur admin par défaut (mot de passe: admin123)
 -- Note: Le hash doit être généré par votre application

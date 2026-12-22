@@ -4,6 +4,40 @@ const express = require('express');
 const router = express.Router();
 const { sequelize } = require('../models');
 const packageJson = require('../package.json');
+const authMiddleware = require('../middlewares/authMiddleware');
+const verifyRole = require('../middlewares/verifyRole');
+const { readBackup } = require('../services/backupStatus');
+const { queueHealth } = require('../services/emailQueue');
+const { readWatch } = require('../services/watchdog');
+
+router.get('/admin/health', authMiddleware, verifyRole(['admin']), async (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const [backup, watch, mail] = await Promise.all([readBackup(sequelize.config.database), readWatch(),
+      queueHealth().catch(() => null)]);
+    const info = req.app.locals.monitor.snapshot();
+    const pool = sequelize.connectionManager.pool;
+    if (backup.state !== 'ok') info.alerts.push('backup');
+    if (watch && (!watch.at || info.at - watch.at > 180000 || watch.at > info.at)) info.alerts.push('watch');
+    else if (watch && watch.state !== 'ok') info.alerts.push('lastCheck');
+    if (!info.probe?.available || info.at - info.probe.at > 15000) info.alerts.push('database');
+    if (!mail || mail.mode === 'unconfigured' || mail.failed || mail.held || mail.late || mail.retrying) info.alerts.push('mail');
+    res.json({
+      ...info, backup, watch, mail,
+      uptime: Math.floor(process.uptime()), memoryMB: Math.round(process.memoryUsage().rss / 1048576),
+      pool: { using: pool.using, max: pool.maxSize, waiting: pool.waiting }
+    });
+  } catch (error) { next(error); }
+});
+
+// Liveness public minimal : aucune information d'infrastructure ou de base.
+router.get('/healthcheck', (_req, res) => {
+  return res.status(200).json({
+    status: 'ok',
+    service: 'reservation-salles',
+    version: packageJson.version || '1.0.0'
+  });
+});
 
 /**
  * @swagger
@@ -29,7 +63,7 @@ const packageJson = require('../package.json');
  *                 performance:
  *                   type: object
  */
-router.get('/meta', async (req, res) => {
+router.get('/meta', authMiddleware, verifyRole(['admin']), async (req, res) => {
   try {
     // Test de connexion DB
     let dbStatus = 'DÉCONNECTÉ';
@@ -48,8 +82,8 @@ router.get('/meta', async (req, res) => {
         port: dbConfig.port,
         version: await sequelize.databaseVersion()
       };
-    } catch (error) {
-      dbInfo.erreur = error.message;
+    } catch (_error) {
+      dbInfo.erreur = 'indisponible';
     }
 
     // Informations système
@@ -109,7 +143,6 @@ router.get('/meta', async (req, res) => {
     res.status(500).json({
       succès: false,
       message: 'Erreur lors de la récupération des métadonnées système',
-      erreur: error.message,
       horodatage: new Date().toISOString()
     });
   }
@@ -126,10 +159,9 @@ router.get('/meta', async (req, res) => {
  *       200:
  *         description: Informations de version récupérées avec succès
  */
-router.get('/version', (req, res) => {
+router.get('/version', authMiddleware, verifyRole(['admin']), (req, res) => {
   try {
     const dependencies = packageJson.dependencies || {};
-    const devDependencies = packageJson.devDependencies || {};
 
     const versionInfo = {
       api: {
@@ -167,8 +199,7 @@ router.get('/version', (req, res) => {
     console.error('❌ Erreur GET /api/version:', error);
     res.status(500).json({
       succès: false,
-      message: 'Erreur lors de la récupération des informations de version',
-      erreur: error.message
+      message: 'Erreur lors de la récupération des informations de version'
     });
   }
 });
@@ -184,7 +215,7 @@ router.get('/version', (req, res) => {
  *       200:
  *         description: Inventaire des routes récupéré avec succès
  */
-router.get('/info', (req, res) => {
+router.get('/info', authMiddleware, verifyRole(['admin']), (req, res) => {
   try {
     // Inventaire des routes principales (à adapter selon votre structure réelle)
     const routesInventory = {
@@ -363,8 +394,7 @@ router.get('/info', (req, res) => {
     console.error('❌ Erreur GET /api/info:', error);
     res.status(500).json({
       succès: false,
-      message: 'Erreur lors de la récupération de l\'inventaire des routes',
-      erreur: error.message
+      message: 'Erreur lors de la récupération de l\'inventaire des routes'
     });
   }
 });

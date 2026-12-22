@@ -1,112 +1,198 @@
 
 const { Op } = require("sequelize");
-const verifyMinimumRole = require("../middlewares/verifyMinimumRole");
 const verifyRole = require("../middlewares/verifyRole");
 const express = require("express");
 const router = express.Router();
-const { Reservation, User, Room, Department, AuditLog, Notification, SupportTicket, RecurringMeeting, ProposedAlternative } = require("../models");
+const { User, History, sequelize } = require("../models");
 const authMiddleware = require("../middlewares/authMiddleware");
-const { horairesValides, dureeMinimale } = require("../utils/validations");
-const autoAudit = require("../middlewares/autoAudit");
+const { validators } = require("../middleware/validation");
+
 const {ROLES_USER_UPDATE} = require("../constants/permissions");
-const { UPDATE_USER } = require("../constants/actions"); // "UPDATE_USER"
+
 const safeResponse = require("../utils/safeResponse");
 
-// Suppression complète d’un utilisateur et toutes ses dépendances (admin)
-router.delete("/:id/full", authMiddleware, verifyRole(["admin"]), async (req, res) => {
-  const { id } = req.params;
+const serializeUser = (user) => ({
+  id: user.id,
+  nom: user.nom,
+  prenom: user.prenom,
+  email: user.email,
+  role: user.role,
+  poste: user.poste,
+  telephone: user.telephone,
+  actif: user.actif,
+  createdAt: user.createdAt,
+  updatedAt: user.updatedAt
+});
+
+// Création d'un membre et attribution de son rôle (admin uniquement)
+router.post("/", authMiddleware, verifyRole(["admin"]), validators.validateAdminCreateUser, async (req, res) => {
+  const { nom, prenom, email, password, role, poste, telephone } = req.body;
+
   try {
-    const user = await User.findByPk(id);
-    if (!user) {
-      return res.status(404).json({ error: "Utilisateur introuvable" });
+    const existingUser = await User.findOne({ where: { email } });
+    if (existingUser) {
+      return res.status(409).json({
+        success: false,
+        message: "Un utilisateur avec cet email existe déjà"
+      });
     }
-    // Supprimer toutes les notifications liées AVANT toute suppression (évite les contraintes)
-    if (Notification) {
-      await Notification.destroy({ where: { user_id: id } });
+
+    // Le modèle User chiffre le mot de passe avec son hook beforeCreate.
+    const user = await User.create({
+      nom,
+      prenom,
+      email,
+      password,
+      role,
+      poste,
+      telephone,
+      actif: true
+    });
+
+    if (History) {
+      try {
+        await History.create({
+          user_id: req.user.id,
+          type: "CREATION_UTILISATEUR",
+          action: "Création d'un utilisateur",
+          description: `${req.user.email || `Administrateur #${req.user.id}`} a créé le compte ${user.email}`,
+          details: {
+            created_user_id: user.id,
+            created_user_role: user.role
+          }
+        });
+      } catch (auditError) {
+        console.error("Erreur journalisation création utilisateur:", auditError);
+      }
     }
-    // Supprimer toutes les alternatives proposées par cet utilisateur (clé étrangère proposed_by)
-    if (typeof ProposedAlternative !== "undefined" && ProposedAlternative) {
-      await ProposedAlternative.destroy({ where: { proposed_by: id } });
-    }
-    // Suppression des réservations
-    await Reservation.destroy({ where: { user_id: id } });
-    // Suppression des salles
-    if (user.role === "responsable") {
-      await Room.destroy({ where: { responsable_id: id } });
-    }
-    // Suppression des départements
-    if (user.role === "responsable") {
-      await Department.destroy({ where: { responsable_id: id } });
-    }
-    // Suppression des logs d’audit
-    await AuditLog.destroy({ where: { user_id: id } });
-    // Suppression des tickets support
-    if (SupportTicket) {
-      await SupportTicket.destroy({ where: { user_id: id } });
-    }
-    // Suppression des réunions récurrentes
-    if (RecurringMeeting) {
-      await RecurringMeeting.destroy({ where: { responsable_id: id } });
-    }
-    // Enfin, suppression du user
-    await user.destroy();
-    return res.json({ success: true, message: "Utilisateur et toutes ses données liées supprimés" });
+
+    return res.status(201).json({
+      success: true,
+      message: "Utilisateur créé avec succès",
+      user: serializeUser(user)
+    });
   } catch (error) {
-    console.error("Erreur suppression complète utilisateur:", error);
-    return res.status(500).json({ error: "Erreur lors de la suppression complète de l'utilisateur" });
+    if (error?.name === "SequelizeUniqueConstraintError") {
+      return res.status(409).json({
+        success: false,
+        message: "Un utilisateur avec cet email existe déjà"
+      });
+    }
+
+    console.error("Erreur création utilisateur:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Erreur lors de la création de l'utilisateur"
+    });
   }
+});
+
+// La suppression destructive est volontairement désactivée afin de préserver la traçabilité.
+router.delete("/:id/full", authMiddleware, verifyRole(["admin"]), validators.validateId, async (req, res) => {
+  return res.status(410).json({
+    error: "La suppression définitive est désactivée. Désactivez le compte pour conserver les réservations et les journaux."
+  });
 });
 
 
 //const { Reservation, User } = require("../models");
 //const authMiddleware = require("../middlewares/authMiddleware");
 //const { horairesValides, dureeMinimale } = require("../utils/validations");
-//const autoAudit = require("../middlewares/autoAudit");
 
 
-// Suppression d’un utilisateur (admin)
-router.delete("/:id", authMiddleware, verifyRole(["admin"]), async (req, res) => {
+
+// Compatibilité avec les anciens clients : une demande de suppression archive le compte.
+router.delete("/:id", authMiddleware, verifyRole(["admin"]), validators.validateId, async (req, res) => {
   const { id } = req.params;
+  if (Number(id) === req.user.id) {
+    return res.status(409).json({ error: "Vous ne pouvez pas désactiver votre propre compte." });
+  }
+
+  let transaction;
   try {
-    const user = await User.findByPk(id);
+    transaction = await sequelize.transaction();
+    const user = await User.findByPk(id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
     if (!user) {
+      await transaction.rollback();
       return res.status(404).json({ error: "Utilisateur introuvable" });
     }
-    // Supprimer toutes les notifications liées à cet utilisateur
-    if (Notification) {
-      await Notification.destroy({ where: { user_id: id } });
-    }
-    // Supprimer toutes les alternatives proposées par cet utilisateur (clé étrangère proposed_by)
-    if (typeof ProposedAlternative !== "undefined" && ProposedAlternative) {
-      await ProposedAlternative.destroy({ where: { proposed_by: id } });
-    }
-    // Supprimer toutes les réservations validées par cet utilisateur (clé étrangère validee_par)
-    await Reservation.destroy({ where: { validee_par: id } });
-    // (Optionnel) Supprimer d'autres dépendances si besoin ici
-    await user.destroy();
-    return res.json({ success: true, message: "Utilisateur supprimé" });
+
+    user.actif = false;
+    user.session_version = Number(user.session_version || 0) + 1;
+    await user.save({ transaction });
+    await History.create({
+      user_id: req.user.id,
+      type: "DESACTIVATION_UTILISATEUR",
+      action: "Désactivation d'un utilisateur",
+      description: `${req.user.email || `Administrateur #${req.user.id}`} a désactivé le compte ${user.email || `#${user.id}`}`,
+      details: { target_user_id: user.id, ancien_actif: true, nouveau_actif: false, sessions_revoquees: true }
+    }, { transaction });
+
+    await transaction.commit();
+    return res.json({
+      success: true,
+      id: user.id,
+      actif: false,
+      message: "Utilisateur désactivé; ses données et son historique sont conservés."
+    });
   } catch (error) {
-    console.error("Erreur suppression utilisateur:", error);
-    return res.status(500).json({ error: "Erreur lors de la suppression de l'utilisateur" });
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
+    console.error("Erreur archivage utilisateur:", error);
+    return res.status(500).json({ error: "Erreur lors de la désactivation de l'utilisateur" });
   }
 });
 
 // Désactiver ou réactiver un utilisateur (admin)
-router.put("/:id/actif", authMiddleware, verifyRole(["admin"]), async (req, res) => {
+router.put("/:id/actif", authMiddleware, verifyRole(["admin"]), validators.validateId, validators.validateActiveUser, async (req, res) => {
   const { id } = req.params;
   const { actif } = req.body;
   if (typeof actif !== "boolean") {
     return res.status(400).json({ error: "Le champ 'actif' doit être un booléen." });
   }
+  if (Number(id) === req.user.id && actif === false) {
+    return res.status(409).json({ error: "Vous ne pouvez pas désactiver votre propre compte." });
+  }
+
+  let transaction;
   try {
-    const user = await User.findByPk(id);
+    transaction = await sequelize.transaction();
+    const user = await User.findByPk(id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
     if (!user) {
+      await transaction.rollback();
       return res.status(404).json({ error: "Utilisateur introuvable" });
     }
+    const previousActive = user.actif;
     user.actif = actif;
-    await user.save();
+    if (previousActive !== actif) {
+      user.session_version = Number(user.session_version || 0) + 1;
+    }
+    await user.save({ transaction });
+    await History.create({
+      user_id: req.user.id,
+      type: actif ? "REACTIVATION_UTILISATEUR" : "DESACTIVATION_UTILISATEUR",
+      action: actif ? "Réactivation d'un utilisateur" : "Désactivation d'un utilisateur",
+      description: `${req.user.email || `Administrateur #${req.user.id}`} a ${actif ? 'réactivé' : 'désactivé'} le compte ${user.email || `#${user.id}`}`,
+      details: {
+        target_user_id: user.id,
+        ancien_actif: previousActive,
+        nouveau_actif: actif,
+        sessions_revoquees: previousActive !== actif
+      }
+    }, { transaction });
+    await transaction.commit();
     return res.json({ success: true, id: user.id, actif: user.actif });
   } catch (error) {
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
     console.error("Erreur désactivation utilisateur:", error);
     return res.status(500).json({ error: "Erreur lors de la désactivation" });
   }
@@ -116,11 +202,12 @@ router.put("/:id/actif", authMiddleware, verifyRole(["admin"]), async (req, res)
 
 
 
-router.get("/registry", authMiddleware, verifyRole(["admin"]), async (req, res) => {
-  const { role, email, nom, limit, offset } = req.query;
+router.get("/registry", authMiddleware, verifyRole(["admin"]), validators.validateUserRegistryQuery, async (req, res) => {
+  const { role, email, nom, actif, limit, offset } = req.query;
   // Construction du filtre dynamique pour la recherche
   const filtre = {};
   if (role) filtre.role = role;
+  if (actif !== undefined) filtre.actif = actif;
   if (email) filtre.email = { [Op.like]: `%${email}%` };
   if (nom) {
     // Recherche sur nom OU prénom OU email (fréquent en admin)
@@ -142,7 +229,7 @@ router.get("/registry", authMiddleware, verifyRole(["admin"]), async (req, res) 
     const utilisateurs = await User.findAll({
       where: filtre,
       attributes: ["id", "nom", "prenom", "email", "role", "telephone", "actif", "createdAt", "updatedAt"],
-      order: [["nom", "ASC"]],
+      order: [["nom", "ASC"], ["prenom", "ASC"], ["id", "ASC"]],
       limit: pageLimit,
       offset: pageOffset
     });
@@ -176,77 +263,16 @@ router.get("/registry", authMiddleware, verifyRole(["admin"]), async (req, res) 
     return res.status(500).json({ error: "Erreur lors de la récupération des utilisateurs" });
   }
 });
-// 🔹 POST /api/reservations : Création sécurisée avec hiérarchie de rôles
-router.post("/register", authMiddleware, verifyMinimumRole("utilisateur"), async (req, res) => {
-  const { room_id, date, heure_debut, heure_fin, statut, equipements_attribues } = req.body;
-  const user_id = req.user.id;
-
-  try {
-    if (!room_id || !date || !heure_debut || !heure_fin) {
-      // ERREUR CORRIGÉE : res.status() avec objet au lieu du code de statut
-      return res.status(400).json({ error: "⛔ Paramètres requis manquants" });
-    }
-
-    if (!horairesValides(heure_debut, heure_fin)) {
-      return res.status(400).json({
-        error: "⛔ Créneau invalide : l'heure de fin doit être après l'heure de début"
-      });
-    }
-
-    if (!dureeMinimale(heure_debut, heure_fin)) {
-      return res.status(400).json({
-        error: "⛔ Durée trop courte : minimum 30 minutes requises"
-      });
-    }
-
-    const chevauchement = await Reservation.findOne({
-      where: {
-        room_id,
-        date,
-        [Op.or]: [
-          { heure_debut: { [Op.between]: [heure_debut, heure_fin] } },
-          { heure_fin: { [Op.between]: [heure_debut, heure_fin] } },
-          {
-            [Op.and]: [
-              { heure_debut: { [Op.lte]: heure_debut } },
-              { heure_fin: { [Op.gte]: heure_fin } }
-            ]
-          }
-        ]
-      }
-    });
-
-    if (chevauchement) {
-      return res.status(409).json({ error: "⛔ La salle est déjà réservée à ce créneau." });
-    }
-
-    const nouvelleReservation = await Reservation.create({
-      user_id,
-      room_id,
-      date,
-      heure_debut,
-      heure_fin,
-      statut: statut ?? "en_attente",
-      equipements_attribues
-    });
-
-    return res.status(201).json({
-      message: "✅ Réservation créée",
-      reservation: nouvelleReservation
-    });
-  } catch (error) {
-    console.error("❌ GET api/users/:id/reservations :", error);
-    return res.status(500).json({ error: "Erreur serveur" });
-  }
-});
-
-router.put("/update/:userId", authMiddleware, autoAudit({ action: UPDATE_USER, cibleType: "User" }), verifyRole(ROLES_USER_UPDATE), async (req, res) => {
+router.put("/update/:userId", authMiddleware, verifyRole(ROLES_USER_UPDATE), validators.validateUserId, validators.validateUpdateUser, async (req, res) => {
   const { userId } = req.params;
   try {
     const user = await User.findByPk(userId);
     if (!user) {
       return res.status(404).json({ error: "Utilisateur introuvable" });
     }
+    const previousRole = user.role;
+    const previousActive = user.actif;
+
     // Met à jour uniquement les champs présents dans req.body
     const updatableFields = ["role", "nom", "prenom", "email", "telephone", "actif"];
     updatableFields.forEach(field => {
@@ -254,12 +280,17 @@ router.put("/update/:userId", authMiddleware, autoAudit({ action: UPDATE_USER, c
         user[field] = req.body[field];
       }
     });
-    await user.save();
+    if (user.role !== previousRole || user.actif !== previousActive) {
+      user.session_version = Number(user.session_version || 0) + 1;
+    }
+    await sequelize.transaction(async transaction => user.save({ transaction }));
+
     return res.json({
       success: true,
-      user: user.toJSON()
+      user: serializeUser(user)
     });
   } catch (error) {
+    if (error.name === "SequelizeUniqueConstraintError") return res.status(409).json({ error: "Adresse déjà utilisée" });
     console.error("Erreur update user:", error);
     return res.status(500).json({ error: "Erreur lors de la mise à jour de l'utilisateur" });
   }

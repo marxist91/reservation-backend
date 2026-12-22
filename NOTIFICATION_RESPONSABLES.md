@@ -301,8 +301,8 @@ Au démarrage du serveur, vous verrez :
    ```env
    EMAIL_HOST=smtp.gmail.com
    EMAIL_PORT=587
-   EMAIL_USER=marxist1991@gmail.com
-   EMAIL_PASSWORD=cemj ekug vukr qntb
+   EMAIL_USER=notifications@example.com
+   EMAIL_PASSWORD=replace-with-smtp-password
    ```
 
 2. **Vérifier les responsables** dans la base :

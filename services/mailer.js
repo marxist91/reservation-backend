@@ -1,4 +1,5 @@
 const nodemailer = require("nodemailer");
+const logger = require('../helpers/logger');
 
 const transport = nodemailer.createTransport({
   host: process.env.SMTP_HOST,
@@ -19,10 +20,10 @@ module.exports = async function sendMail({ to, subject, html }) {
       html,
     });
 
-    console.log("✅ Email envoyé :", info.messageId);
+    logger.info('E-mail envoyé');
     return info;
   } catch (error) {
-    console.error("❌ Erreur lors de l’envoi d’email :", error.message);
+    logger.error('Échec de l’envoi e-mail', error);
     throw error;
   }
 };

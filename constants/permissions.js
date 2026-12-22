@@ -8,8 +8,10 @@ exports.USER_ROLES = [
 //  Statuts métier des réservations
 exports.RESERVATION_STATUTS = [
   "en_attente",
-  "validée",
-  "annulée"
+  "validee",
+  "rejetee",
+  "annulee",
+  "terminee"
 ];
 
 exports.ROLE_LEVEL = {

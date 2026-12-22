@@ -1,74 +1,59 @@
 const express = require('express');
 const router = express.Router();
-const { ProposedAlternative, Reservation, Room, User, Notification, sequelize } = require('../models');
+const { ProposedAlternative, Reservation, Room, User, Department, Notification, Setting, sequelize } = require('../models');
 const { authenticateToken } = require('../middleware/auth');
-const emailService = require('../services/emailService');
+const { enqueue } = require('../services/bookingEmails');
+const {
+  ReservationIntegrityError,
+  parseLomeDateTime,
+  BLOCKING_RESERVATION_STATUSES,
+  validateBookingWindow,
+  BOOKING_TRANSACTION,
+  lockBookableRoom,
+  findReservationConflict
+} = require('../utils/reservationIntegrity');
+const { withDevelopmentDetails } = require('../utils/publicError');
+const { validators } = require('../middleware/validation');
 
 // GET /api/alternatives/pending - Récupérer les propositions en attente pour l'utilisateur connecté
 router.get('/pending', authenticateToken, async (req, res) => {
   try {
-    console.log('🔍 GET /alternatives/pending - User ID:', req.user.id);
-    
-    // Récupérer les IDs des réservations de l'utilisateur
-    const userReservations = await Reservation.findAll({
-      where: { user_id: req.user.id },
-      attributes: ['id']
-    });
-    
-    const reservationIds = userReservations.map(r => r.id);
-    console.log('🔍 Reservation IDs de l\'utilisateur:', reservationIds);
-
-    if (reservationIds.length === 0) {
-      console.log('⚠️ Aucune réservation trouvée pour cet utilisateur');
-      return res.json([]);
-    }
-
-    // Récupérer les propositions alternatives en attente
     const alternatives = await ProposedAlternative.findAll({
-      where: {
-        original_reservation_id: reservationIds,
-        status: 'pending'
-      },
+      where: { status: 'pending' },
       include: [
         {
           model: Reservation,
           as: 'originalReservation',
+          required: true,
+          where: { user_id: req.user.id },
+          attributes: ['id', 'user_id', 'date_debut', 'date_fin', 'motif', 'rejection_reason', 'room_id'],
           include: [
-            {
-              model: Room,
-              as: 'salle'
-            }
+            { model: Room, as: 'salle', attributes: ['id', 'nom'] },
+            { model: Department, as: 'department', attributes: ['id', 'name'] }
           ]
         },
-        {
-          model: Room,
-          as: 'proposedRoom'
-        },
+        { model: Room, as: 'proposedRoom', attributes: ['id', 'nom', 'capacite'] },
         {
           model: User,
           as: 'proposer',
-          attributes: ['id', 'nom', 'prenom', 'email']
+          attributes: ['id', 'nom', 'prenom']
         }
       ],
       order: [['createdAt', 'DESC']]
     });
 
-    console.log('✅ Propositions alternatives trouvées:', alternatives.length);
     res.json(alternatives);
   } catch (error) {
     console.error('❌ Erreur lors de la récupération des propositions alternatives:', error);
-    res.status(500).json({
-      error: 'Erreur serveur',
-      message: error.message
-    });
+    res.status(500).json(withDevelopmentDetails({ error: 'Erreur serveur' }, error));
   }
 });
 
 // POST /api/alternatives/:id/accept - Accepter une proposition alternative
-router.post('/:id/accept', authenticateToken, async (req, res) => {
-  const transaction = await sequelize.transaction();
-  
+router.post('/:id/accept', authenticateToken, validators.validateId, validators.validateEmptyAction, async (req, res) => {
+  let transaction;
   try {
+    transaction = await sequelize.transaction(BOOKING_TRANSACTION);
     const alternativeId = parseInt(req.params.id);
 
     // Récupérer la proposition avec les détails
@@ -88,10 +73,11 @@ router.post('/:id/accept', authenticateToken, async (req, res) => {
           attributes: ['id', 'prenom', 'nom', 'email', 'role']
         }
       ],
-      transaction
+      transaction,
+      lock: transaction.LOCK.UPDATE
     });
 
-    if (!alternative) {
+    if (!alternative?.originalReservation) {
       await transaction.rollback();
       return res.status(404).json({ message: 'Proposition non trouvée' });
     }
@@ -106,6 +92,34 @@ router.post('/:id/accept', authenticateToken, async (req, res) => {
     if (alternative.status !== 'pending') {
       await transaction.rollback();
       return res.status(400).json({ message: 'Cette proposition a déjà été traitée' });
+    }
+
+    const bookingSettings = await Setting.findOne({ transaction });
+    validateBookingWindow({
+      startDateTime: new Date(alternative.proposed_date_debut),
+      endDateTime: new Date(alternative.proposed_date_fin),
+      settings: bookingSettings
+    });
+
+    await lockBookableRoom({
+      Room,
+      roomId: alternative.proposed_room_id,
+      transaction,
+      participants: alternative.originalReservation.nombre_participants ?? 1
+    });
+
+    const conflict = await findReservationConflict({
+      Reservation,
+      roomId: alternative.proposed_room_id,
+      startDateTime: alternative.proposed_date_debut,
+      endDateTime: alternative.proposed_date_fin,
+      transaction
+    });
+    if (conflict) {
+      throw new ReservationIntegrityError(
+        'Le créneau proposé vient d’être réservé. Veuillez demander une autre proposition.',
+        409
+      );
     }
 
     // Créer une nouvelle réservation avec la salle alternative
@@ -150,28 +164,11 @@ router.post('/:id/accept', authenticateToken, async (req, res) => {
         lu: false
       }, { transaction });
 
-      // Envoyer email à l'admin qui a proposé l'alternative
-      // Envoyer les emails en arrière-plan pour éviter de bloquer la réponse HTTP
-      setImmediate(() => {
-        emailService.sendAlternativeAccepted(alternative.proposer.email, {
-          proposerName: `${alternative.proposer.prenom} ${alternative.proposer.nom}`,
-          userName: `${currentUser.prenom} ${currentUser.nom}`,
-          roomName: alternative.proposedRoom.nom,
-          date: new Date(alternative.proposed_date_debut).toLocaleDateString('fr-FR', { 
-            weekday: 'long', 
-            year: 'numeric', 
-            month: 'long', 
-            day: 'numeric' 
-          }),
-          time: `${new Date(alternative.proposed_date_debut).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })} - ${new Date(alternative.proposed_date_fin).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`
-        }).then(() => {
-          console.log(`📧 Email d'acceptation envoyé à ${alternative.proposer.email}`);
-        }).catch((emailError) => {
-          console.error("⚠️ Erreur envoi email d'acceptation:", emailError && emailError.message ? emailError.message : emailError);
-        });
+      const managers = await User.findAll({
+        where: { role: ['admin', 'responsable'], actif: true }, attributes: ['id'], transaction
       });
+      await enqueue(transaction, newReservation, 'accepted', [alternative.proposer, ...managers]);
     }
-
     await transaction.commit();
 
     res.json({
@@ -179,74 +176,51 @@ router.post('/:id/accept', authenticateToken, async (req, res) => {
       newReservation
     });
   } catch (error) {
-    await transaction.rollback();
+    if (transaction && !transaction.finished) await transaction.rollback();
     console.error('Erreur lors de l\'acceptation de la proposition:', error);
-    res.status(500).json({
-      error: 'Erreur serveur',
-      message: error.message
+    res.status(error instanceof ReservationIntegrityError ? error.statusCode : 500).json({
+      error: error instanceof ReservationIntegrityError ? error.message : 'Erreur serveur'
     });
   }
 });
 
 // POST /api/alternatives/:id/reject - Refuser une proposition alternative
-router.post('/:id/reject', authenticateToken, async (req, res) => {
+router.post('/:id/reject', authenticateToken, validators.validateId, validators.validateEmptyAction, async (req, res) => {
   try {
-    const alternativeId = parseInt(req.params.id);
-
-    // Récupérer la proposition
-    const alternative = await ProposedAlternative.findByPk(alternativeId, {
-      include: [
-        {
-          model: Reservation,
-          as: 'originalReservation'
-        }
-      ]
-    });
-
-    if (!alternative) {
-      return res.status(404).json({ message: 'Proposition non trouvée' });
-    }
-
-    // Vérifier que l'utilisateur est bien le propriétaire
-    if (alternative.originalReservation.user_id !== req.user.id) {
-      return res.status(403).json({ message: 'Non autorisé à refuser cette proposition' });
-    }
-
-    // Vérifier que la proposition est toujours en attente
-    if (alternative.status !== 'pending') {
-      return res.status(400).json({ message: 'Cette proposition a déjà été traitée' });
-    }
-
-    // Mettre à jour le statut
-    alternative.status = 'rejected';
-    alternative.responded_at = new Date();
-    await alternative.save();
-
-    // Notifier l'admin qui a proposé l'alternative
-    if (alternative.proposed_by) {
-      await Notification.create({
-        user_id: alternative.proposed_by,
-        type: 'alternative_rejected',
-        titre: 'Proposition alternative refusée',
-        message: `${req.user.prenom} ${req.user.nom} a refusé votre proposition alternative`,
-        lu: false
+    // Le refus et l’acceptation verrouillent la même ligne avant de lire le statut.
+    const result = await sequelize.transaction(async transaction => {
+      const alternative = await ProposedAlternative.findByPk(req.params.id, {
+        include: [{ model: Reservation, as: 'originalReservation', attributes: ['user_id'] }],
+        transaction,
+        lock: transaction.LOCK.UPDATE
       });
-    }
+      if (!alternative?.originalReservation) return { status: 404, message: 'Proposition non trouvée' };
+      if (alternative.originalReservation.user_id !== req.user.id) return { status: 403, message: 'Non autorisé à refuser cette proposition' };
+      if (alternative.status !== 'pending') return { status: 400, message: 'Cette proposition a déjà été traitée' };
+      alternative.status = 'rejected';
+      alternative.responded_at = new Date();
+      await alternative.save({ transaction });
 
-    res.json({
-      message: 'Proposition refusée'
+      if (alternative.proposed_by) {
+        await Notification.create({
+          user_id: alternative.proposed_by,
+          type: 'alternative_rejected',
+          titre: 'Proposition alternative refusée',
+          message: `${req.user.prenom} ${req.user.nom} a refusé votre proposition alternative`,
+          lu: false
+        }, { transaction });
+      }
+      return { status: 200, message: 'Proposition refusée' };
     });
+    return res.status(result.status).json({ message: result.message });
   } catch (error) {
     console.error('Erreur lors du refus de la proposition:', error);
-    res.status(500).json({
-      error: 'Erreur serveur',
-      message: error.message
-    });
+    res.status(500).json(withDevelopmentDetails({ error: 'Erreur serveur' }, error));
   }
 });
 
 // GET /api/alternatives/available-rooms - Récupérer les salles disponibles pour une date/heure donnée
-router.get('/available-rooms', authenticateToken, async (req, res) => {
+router.get('/available-rooms', authenticateToken, validators.validateAlternativeAvailabilityQuery, async (req, res) => {
   try {
     const { date, startTime, endTime, excludeReservationId } = req.query;
 
@@ -254,44 +228,19 @@ router.get('/available-rooms', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Date, heure de début et heure de fin sont obligatoires' });
     }
 
-    // Construire les timestamps
-    const dateDebut = `${date} ${startTime}`;
-    const dateFin = `${date} ${endTime}`;
+    const dateDebut = parseLomeDateTime(date, startTime);
+    const dateFin = parseLomeDateTime(date, endTime);
+    if (dateFin <= dateDebut) return res.status(400).json({ error: "Créneau invalide" });
 
-    // Récupérer toutes les salles
-    const allRooms = await Room.findAll({
-      where: { statut: 'disponible' }
-    });
-
-    // Récupérer les réservations qui chevauchent cette période
+    const allRooms = await Room.findAll({ where: { statut: 'disponible' } });
+    // Deux réunions consécutives peuvent partager la même heure de fin et de début.
     const { Op } = require('sequelize');
     const conflictingReservations = await Reservation.findAll({
       where: {
-        id: excludeReservationId ? { [Op.ne]: excludeReservationId } : undefined,
-        statut: {
-          [Op.in]: ['en_attente', 'validee']
-        },
-        [Op.or]: [
-          {
-            // Cas 1: La réservation commence pendant notre créneau
-            date_debut: {
-              [Op.between]: [dateDebut, dateFin]
-            }
-          },
-          {
-            // Cas 2: La réservation se termine pendant notre créneau
-            date_fin: {
-              [Op.between]: [dateDebut, dateFin]
-            }
-          },
-          {
-            // Cas 3: La réservation englobe totalement notre créneau
-            [Op.and]: [
-              { date_debut: { [Op.lte]: dateDebut } },
-              { date_fin: { [Op.gte]: dateFin } }
-            ]
-          }
-        ]
+        ...(excludeReservationId && { id: { [Op.ne]: excludeReservationId } }),
+        statut: { [Op.in]: BLOCKING_RESERVATION_STATUSES },
+        date_debut: { [Op.lt]: dateFin },
+        date_fin: { [Op.gt]: dateDebut }
       },
       attributes: ['room_id']
     });
@@ -304,11 +253,9 @@ router.get('/available-rooms', authenticateToken, async (req, res) => {
 
     res.json(availableRooms);
   } catch (error) {
+    if (error instanceof ReservationIntegrityError) return res.status(error.statusCode).json({ error: error.message });
     console.error('Erreur lors de la récupération des salles disponibles:', error);
-    res.status(500).json({
-      error: 'Erreur serveur',
-      message: error.message
-    });
+    res.status(500).json(withDevelopmentDetails({ error: 'Erreur serveur' }, error));
   }
 });
 

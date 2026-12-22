@@ -37,18 +37,21 @@ const optionalAuth = async (req, res, next) => {
     if (token) {
       const jwt = require('jsonwebtoken');
       const { User } = require('../models');
-      const SECRET = process.env.JWT_SECRET || "fallback-dev-secret";
+      const { getJwtSecret, JWT_VERIFY_OPTIONS } = require('../config/jwt');
 
-      const decoded = jwt.verify(token, SECRET);
-      const user = await User.findByPk(decoded.userId, {
-        attributes: ['id', 'email', 'role', 'isActive']
+      const decoded = jwt.verify(token, getJwtSecret(), JWT_VERIFY_OPTIONS);
+      const user = await User.findByPk(decoded.id, {
+        attributes: ['id', 'email', 'role', 'actif', 'session_version']
       });
 
-      if (user && user.isActive) {
+      if (user && user.actif && decoded.jti && String(decoded.sub) === String(user.id)
+        && decoded.sv === user.session_version
+        && await require('../services/accessSessions').findOpenSession(user.id, decoded.jti, false)) {
         req.user = {
-          userId: user.id,
+          id: user.id,
           email: user.email,
-          role: user.role
+          role: user.role,
+          sessionId: decoded.jti
         };
       }
     }

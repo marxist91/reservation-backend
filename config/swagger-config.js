@@ -108,7 +108,6 @@ const options = {
               },
               description: 'Liste des équipements disponibles'
             },
-            // (price schema removed)
             statut: {
               type: 'string',
               enum: ['disponible', 'maintenance', 'hors_service'],
@@ -153,7 +152,6 @@ const options = {
               enum: ['en_attente', 'confirme', 'annule', 'termine'],
               description: 'Statut de la réservation'
             },
-            // (price schema removed)
             notes: {
               type: 'string',
               description: 'Notes additionnelles'

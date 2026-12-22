@@ -52,7 +52,7 @@ underscored: false  // Colonnes en camelCase (createdAt)
 #### models/room.js
 ```javascript
 // ✅ Toutes colonnes ajoutées: description, batiment, etage, superficie,
-//    prix_heure, statut, image_url
+//    statut, image_url
 equipements: DataTypes.JSON  // (pas JSONB - MySQL)
 underscored: false
 ```
@@ -106,7 +106,6 @@ Tous les seeders harmonisés avec:
 | Table | Nombre | Détails |
 |-------|--------|---------|
 | **users** | 8 | admin@port-autonome.com (admin), jean.dupont + sophie.martin (responsables), 5 users |
-<!-- | **rooms** | 12 | Capacités: 6-150, Prix: 10-150€/h, Bâtiments: Principal, Annexe, Technique | -->
 | **reservations** | 10 | Statuts: 3 validées, 2 en_attente, 2 confirmées, 1 annulée, 1 rejetée, 1 terminée |
 | **audit_logs** | 0 | Table créée, prête à enregistrer les actions |
 | **action_logs** | 0 | Table créée, prête à enregistrer les logs |
@@ -137,9 +136,6 @@ Authorization: Bearer [TOKEN]
 ```
 
 **Échantillon:**
-- <!-- ID1: Salle de Conférence A - Capacité: 50 - Prix: 75€/h - Statut: disponible -->
-- <!-- ID11: Auditorium - Capacité: 150 - Prix: 150€/h - Statut: disponible -->
-- <!-- ID4: Bureau Partagé 1 - Capacité: 6 - Prix: 15€/h - Statut: disponible -->
 
 ### 4. Liste des Réservations
 ```http
@@ -298,7 +294,7 @@ npx sequelize-cli db:migrate:undo
 ## ⚠️ PROBLÈMES RÉSOLUS AUJOURD'HUI
 
 1. **Migration users incomplète** → Ajout prenom, poste, telephone, rename mot_de_passe→password
-2. **Migration rooms manquait colonnes** → Ajout description, batiment, etage, superficie, prix_heure, statut, image_url
+2. **Migration rooms manquait colonnes** → Ajout description, batiment, etage, superficie, statut, image_url
 3. **Migration reservations incompatible** → Restructuration date/heure → date_debut/date_fin
 4. **Seeders utilisaient snake_case** → Conversion vers camelCase
 5. **ActionLog utilisait JSONB (PostgreSQL)** → Changé en JSON (MySQL)
@@ -316,7 +312,7 @@ npx sequelize-cli db:migrate:undo
 ```env
 DB_HOST=localhost
 <!-- DB_USER removed (use DB_USERNAME=root) -->
-DB_PASSWORD=Reservation2025!
+DB_PASSWORD=replace-with-local-db-password
 DB_NAME=reservation_salles
 DB_PORT=3306
 PORT=3000
@@ -330,7 +326,7 @@ JWT_EXPIRES_IN=7d
 {
   "development": {
     <!-- username references removed -->
-    "password": "Reservation2025!",
+    "password": "replace-with-local-db-password",
     "database": "reservation_salles",
     "host": "localhost",
     "dialect": "mysql"

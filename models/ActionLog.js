@@ -8,5 +8,5 @@ module.exports = (sequelize, DataTypes) => {
     avant: { type: DataTypes.JSON },
     apres: { type: DataTypes.JSON },
     timestamp: { type: DataTypes.DATE, defaultValue: DataTypes.NOW }
-  });
+  }, { tableName: 'actionlog', underscored: true, timestamps: true });
 };

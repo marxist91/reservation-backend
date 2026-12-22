@@ -1,22 +1,5 @@
-const jwt = require('jsonwebtoken');
-
-// Middleware d'authentification JWT
-const authenticateToken = (req, res, next) => {
-    const authHeader = req.headers['authorization'];
-    const token = authHeader && authHeader.split(' ')[1];
-
-    if (!token) {
-        return res.status(401).json({ error: 'Token d\'accès requis' });
-    }
-
-    jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
-        if (err) {
-            return res.status(403).json({ error: 'Token invalide' });
-        }
-        req.user = user;
-        next();
-    });
-};
+// Utilise l'unique middleware JWT durci pour toutes les routes historiques.
+const authenticateToken = require('../middlewares/authMiddleware');
 
 // Middleware de vérification du rôle admin
 const requireAdmin = (req, res, next) => {

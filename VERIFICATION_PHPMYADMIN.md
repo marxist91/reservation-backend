@@ -55,13 +55,11 @@
 - Minimum: **6 personnes** (Bureau Partagé 1)
 - Maximum: **150 personnes** (Auditorium)
 
-<!-- ### Prix -->
 - Minimum: **10€/h** (Espace Détente)
 - Maximum: **150€/h** (Auditorium)
 
 ### Détails complets
 
-<!-- | ID | Nom | Capacité | Bâtiment | Étage | Prix/h | Statut | -->
 |----|-----|----------|----------|-------|--------|--------|
 | 1 | Salle de Conférence A | 50 | Bâtiment Principal | 2ème étage | 75.00€ | disponible |
 | 2 | Salle de Réunion B | 20 | Bâtiment Principal | 1er étage | 35.00€ | disponible |
@@ -213,7 +211,7 @@ Tous les champs JSON (`equipements`, `equipements_supplementaires`) sont correct
 **URL:** http://localhost/phpmyadmin  
 **Base:** reservation_salles  
 <!-- User details removed -->
-**Password:** Reservation2025!
+**Password:** replace-with-local-db-password
 
 ### Navigation recommandée
 1. Cliquer sur `reservation_salles` dans le panneau gauche

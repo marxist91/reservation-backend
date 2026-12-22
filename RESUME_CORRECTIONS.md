@@ -5,7 +5,7 @@
 ### 1. **Configuration XAMPP** ✅
 - ✅ Fichier `.env` adapté pour XAMPP (localhost au lieu de containers Docker)
 - ✅ Fichier `config/config.json` harmonisé avec credentials XAMPP
-- <!-- ✅ Configuration cohérente : `marcel_admin` / `Reservation2025!` -->
+- <!-- ✅ Configuration cohérente : `marcel_admin` / `replace-with-local-db-password` -->
 
 ### 2. **Serveur Principal (server.js)** ✅
 - ✅ Suppression du code dupliqué (double initialisation de `app`)
@@ -26,7 +26,7 @@
 - ✅ Table name : `users` (minuscule, cohérent avec SQL)
 
 #### Room.js
-- ✅ Tous les champs du SQL ajoutés : `description`, `batiment`, `etage`, `superficie`, `prix_heure`, `statut`, `image_url`
+- ✅ Tous les champs du SQL ajoutés : `description`, `batiment`, `etage`, `superficie`, `statut`, `image_url`
 - ✅ Type `equipements` : JSON (au lieu de TEXT)
 - ✅ Statut enum : `disponible`, `maintenance`, `indisponible`
 - ✅ Table name : `rooms`
@@ -34,7 +34,7 @@
 #### Reservation.js
 - ✅ Structure dates corrigée : `date_debut`, `date_fin` (DATETIME au lieu de date + heures séparées)
 - ✅ Statuts complets : `en_attente`, `validee`, `confirmee`, `annulee`, `terminee`, `rejetee`
-- ✅ Ajout champs : `motif`, `nombre_participants`, `equipements_supplementaires`, `prix_total`, `commentaire_admin`, `validee_par`, `validee_le`
+- ✅ Ajout champs : `motif`, `nombre_participants`, `equipements_supplementaires`, `commentaire_admin`, `validee_par`, `validee_le`
 - ✅ Validation : date_fin doit être après date_debut
 - ✅ Association avec validateur (User)
 - ✅ Table name : `reservations`
@@ -164,7 +164,6 @@ reservation-backend/
 2. **Implémenter logique métier** (1h)
    - Validation disponibilité salle (pas de conflit)
    - Workflow validation réservation
-   - <!-- Calcul prix automatique -->
 
 3. **Seeders de données** (30 min)
    - 5-10 utilisateurs

@@ -1,20 +1,63 @@
 const express = require("express");
 const router = express.Router();
 const { Op } = require("sequelize");
-const { Setting, Reservation, Notification, ActionLog } = require("../models");
+const { sequelize, Setting, Reservation, Notification, ActionLog } = require("../models");
 const authMiddleware = require("../middlewares/authMiddleware");
 const verifyRole = require("../middlewares/verifyRole");
 const safeResponse = require("../utils/safeResponse");
 const emailService = require("../services/emailService");
+const { emailTestLimiter } = require("../middlewares/rateLimits");
+const logger = require('../helpers/logger');
+const { withDevelopmentDetails } = require('../utils/publicError');
+const { validators } = require('../middleware/validation');
+
+const { retentionPreview } = require('../services/retentionPreview');
+
+router.get('/retention', authMiddleware, verifyRole(['admin']), async (req, res, next) => {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    res.json(await retentionPreview(sequelize, req.app.locals.dataGovernancePolicy));
+  } catch (error) {
+    next(error);
+  }
+});
+
+const serializePublicAppearance = (settings) => ({
+  primary_color: settings.primary_color,
+  secondary_color: settings.secondary_color,
+  dark_mode: Boolean(settings.dark_mode),
+  compact_mode: Boolean(settings.compact_mode)
+});
+
+const serializeAdminSettings = (settings) => {
+  const data = typeof settings.toJSON === "function" ? settings.toJSON() : { ...settings };
+  const smtpPasswordConfigured = Boolean(data.smtp_password);
+  delete data.smtp_password;
+  return {
+    ...data,
+    smtp_password_configured: smtpPasswordConfigured
+  };
+};
+
+// GET /api/settings/appearance - Thème public, sans aucun paramètre sensible
+router.get("/appearance", async (_req, res) => {
+  try {
+    const settings = await Setting.getSettings();
+    res.set("Cache-Control", "public, max-age=300");
+    return res.json(serializePublicAppearance(settings));
+  } catch (error) {
+    console.error("❌ Erreur lors de la récupération du thème public:", error.message);
+    return res.status(503).json({
+      message: "Le thème personnalisé est temporairement indisponible"
+    });
+  }
+});
 
 // GET /api/settings - Récupérer les paramètres
 router.get("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
   try {
     const settings = await Setting.getSettings();
-    console.log('⚙️ Settings récupérées:', JSON.stringify(settings, null, 2));
-    
-    // Convertir l'instance Sequelize en objet JSON simple
-    const settingsData = settings.toJSON();
+    const settingsData = serializeAdminSettings(settings);
     
     return safeResponse(res, settingsData, 200, {
       action: "get_settings",
@@ -22,10 +65,9 @@ router.get("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
     });
   } catch (error) {
     console.error("❌ Erreur lors de la récupération des paramètres:", error);
-    return safeResponse(res, {
-      message: "Erreur lors de la récupération des paramètres",
-      error: error.message
-    }, 500, {
+    return safeResponse(res, withDevelopmentDetails({
+      message: "Erreur lors de la récupération des paramètres"
+    }, error), 500, {
       action: "get_settings",
       userId: req.user?.id,
       errorMessage: error.message
@@ -34,10 +76,10 @@ router.get("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
 });
 
 // PUT /api/settings - Mettre à jour les paramètres
-router.put("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
+router.put("/", authMiddleware, verifyRole(["admin"]), validators.validateSettingsUpdate, async (req, res) => {
   try {
     const updates = req.body;
-    console.log('💾 PUT /api/settings - Données reçues:', JSON.stringify(updates, null, 2));
+    console.log('💾 PUT /api/settings - Champs reçus:', Object.keys(updates || {}));
     
     // Valider que les données ne sont pas vides
     if (!updates || Object.keys(updates).length === 0) {
@@ -55,6 +97,10 @@ router.put("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
     for (const key of allowedAttrs) {
       if (Object.prototype.hasOwnProperty.call(updates, key)) payload[key] = updates[key];
     }
+    // Une valeur vide signifie « conserver le secret actuel ».
+    if (payload.smtp_password === '') {
+      delete payload.smtp_password;
+    }
 
     if (Object.keys(payload).length === 0) {
       return safeResponse(res, { message: 'Aucun champ modifiable fourni ou champs non autorisés' }, 400, {
@@ -64,10 +110,8 @@ router.put("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
     }
 
     const settings = await Setting.updateSettings(payload);
-    console.log('✅ Paramètres mis à jour:', JSON.stringify(settings, null, 2));
-    
-    // Convertir l'instance Sequelize en objet JSON simple
-    const settingsData = settings.toJSON();
+    console.log('✅ Paramètres mis à jour:', Object.keys(payload));
+    const settingsData = serializeAdminSettings(settings);
     
     return safeResponse(res, {
       message: "Paramètres mis à jour avec succès",
@@ -79,10 +123,9 @@ router.put("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
     });
   } catch (error) {
     console.error("❌ Erreur lors de la mise à jour des paramètres:", error);
-    return safeResponse(res, {
-      message: "Erreur lors de la mise à jour des paramètres",
-      error: error.message
-    }, 500, {
+    return safeResponse(res, withDevelopmentDetails({
+      message: "Erreur lors de la mise à jour des paramètres"
+    }, error), 500, {
       action: "update_settings",
       userId: req.user?.id,
       errorMessage: error.message
@@ -91,7 +134,7 @@ router.put("/", authMiddleware, verifyRole(["admin"]), async (req, res) => {
 });
 
 // PATCH /api/settings/suppress-admin - activer/désactiver la suppression des notifications admins
-router.patch("/suppress-admin", authMiddleware, verifyRole(["admin"]), async (req, res) => {
+router.patch("/suppress-admin", authMiddleware, verifyRole(["admin"]), validators.validateSuppressAdminSetting, async (req, res) => {
   try {
     const { suppress_admin_if_responsable_notified } = req.body;
 
@@ -103,7 +146,7 @@ router.patch("/suppress-admin", authMiddleware, verifyRole(["admin"]), async (re
     }
 
     const settings = await Setting.updateSettings({ suppress_admin_if_responsable_notified });
-    const settingsData = settings.toJSON();
+    const settingsData = serializeAdminSettings(settings);
 
     return safeResponse(res, { message: 'Paramètre mis à jour', settings: settingsData }, 200, {
       action: 'update_suppress_admin',
@@ -112,7 +155,7 @@ router.patch("/suppress-admin", authMiddleware, verifyRole(["admin"]), async (re
     });
   } catch (error) {
     console.error('❌ Erreur update suppress-admin:', error);
-    return safeResponse(res, { message: 'Erreur mise à jour paramètre', error: error.message }, 500, {
+    return safeResponse(res, withDevelopmentDetails({ message: 'Erreur mise à jour paramètre' }, error), 500, {
       action: 'update_suppress_admin',
       userId: req.user?.id,
       errorMessage: error.message
@@ -186,10 +229,9 @@ router.delete("/clear-all-reservations", authMiddleware, verifyRole(["admin"]), 
     });
   } catch (error) {
     console.error("❌ Erreur lors de la suppression des réservations:", error);
-    return safeResponse(res, {
-      message: "Erreur lors de la suppression des réservations",
-      error: error.message
-    }, 500, {
+    return safeResponse(res, withDevelopmentDetails({
+      message: "Erreur lors de la suppression des réservations"
+    }, error), 500, {
       action: "clear_all_reservations",
       userId: req.user?.id,
       errorMessage: error.message
@@ -198,11 +240,12 @@ router.delete("/clear-all-reservations", authMiddleware, verifyRole(["admin"]), 
 });
 
 // POST /api/settings/test-email - Envoyer un email de test
-router.post("/test-email", authMiddleware, verifyRole(["admin"]), async (req, res) => {
+router.post("/test-email", authMiddleware, verifyRole(["admin"]), emailTestLimiter, validators.validateEmptyAction, async (req, res) => {
   try {
     if (!emailService.isReady()) {
       return safeResponse(res, {
-        message: "Le service email n'est pas configuré. Vérifiez les variables EMAIL_HOST, EMAIL_PORT, EMAIL_USER et EMAIL_PASSWORD dans le fichier .env"
+        message: process.env.EMAIL_ENABLED === 'false' ? "Les envois d’e-mails sont désactivés sur ce serveur." :
+          "Le service email n'est pas configuré. Vérifiez les variables EMAIL_HOST, EMAIL_PORT, EMAIL_USER et EMAIL_PASSWORD dans le fichier .env"
       }, 400, {
         action: "test_email",
         userId: req.user?.id
@@ -249,11 +292,10 @@ router.post("/test-email", authMiddleware, verifyRole(["admin"]), async (req, re
       });
     }
   } catch (error) {
-    console.error("❌ Erreur envoi email de test:", error);
-    return safeResponse(res, {
-      message: "Erreur lors de l'envoi de l'email de test",
-      error: error.message
-    }, 500, {
+    logger.error('Envoi de l’e-mail de test impossible', error);
+    return safeResponse(res, withDevelopmentDetails({
+      message: "Erreur lors de l'envoi de l'email de test"
+    }, error), 500, {
       action: "test_email",
       userId: req.user?.id,
       errorMessage: error.message
@@ -261,4 +303,3 @@ router.post("/test-email", authMiddleware, verifyRole(["admin"]), async (req, re
   }
 });
 module.exports = router;
-

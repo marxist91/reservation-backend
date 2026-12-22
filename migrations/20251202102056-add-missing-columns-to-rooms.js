@@ -23,7 +23,6 @@ module.exports = {
       allowNull: true
     });
 
-    // prix_heure column removed from migration per project cleanup
 
     await queryInterface.addColumn('rooms', 'statut', {
       type: Sequelize.ENUM('disponible', 'maintenance', 'indisponible'),
@@ -40,7 +39,6 @@ module.exports = {
   async down(queryInterface, Sequelize) {
     await queryInterface.removeColumn('rooms', 'image_url');
     await queryInterface.removeColumn('rooms', 'statut');
-    // prix_heure removal skipped (column not managed here anymore)
     await queryInterface.removeColumn('rooms', 'superficie');
     await queryInterface.removeColumn('rooms', 'etage');
     await queryInterface.removeColumn('rooms', 'batiment');

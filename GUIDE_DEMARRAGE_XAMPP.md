@@ -26,7 +26,7 @@
 2. Créez un utilisateur :
    <!-- - **Nom** : `marcel_admin` -->
    - **Hôte** : `localhost`
-   <!-- - **Mot de passe** : `Reservation2025!` -->
+   <!-- - **Mot de passe** : `replace-with-local-db-password` -->
    - **Privilèges** : Cocher "Accorder tous les privilèges"
 
 3. Créez la base de données :

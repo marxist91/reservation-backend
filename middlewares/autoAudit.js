@@ -1,4 +1,4 @@
-const AuditLog = require('../models/AuditLog');
+const { AuditLog } = require('../models');
 
 /**
  * Middleware d'audit automatique
@@ -43,8 +43,8 @@ const autoAudit = (options = {}) => {
         let entityId = null;
         if (getEntityId && typeof getEntityId === 'function') {
           entityId = getEntityId(req);
-        } else if (req.params.id) {
-          entityId = req.params.id;
+        } else if (req.params.id || req.params.userId || req.params.roomId) {
+          entityId = req.params.id || req.params.userId || req.params.roomId;
         }
 
         // Préparer les détails de l'action
@@ -108,7 +108,7 @@ const autoAudit = (options = {}) => {
           cible_id: entityId,
           details,
           ancien_etat: ancienEtat,
-          nouvel_etat: null, // Sera rempli après l'action si nécessaire
+          nouvel_etat: req.auditResult || null,
           ip_address: ipAddress,
           user_agent: userAgent,
           metadata,

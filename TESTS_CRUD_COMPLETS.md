@@ -74,7 +74,6 @@ Content-Type: application/json
   "batiment": "Bâtiment Test",
   "etage": "1er étage",
   "superficie": 45.5,
-  "prix_heure": 40,
   "statut": "disponible",
   "equipements": ["WiFi", "Écran", "Tableau blanc"]
 }
@@ -84,7 +83,6 @@ Content-Type: application/json
 - ID créé: 13
 - Nom: Salle de Test QA
 - Capacité: 25 personnes
-- <!-- Prix: 40€/h -->
 - Statut: disponible
 
 **Validations testées:**
@@ -118,12 +116,10 @@ Content-Type: application/json
 - Salle: 13
 - Date: 2025-12-10 09:00 → 11:00
 - Statut: en_attente (par défaut)
-- <!-- Prix total: 80€ (calculé automatiquement: 2h × 40€/h) -->
 
 **Validations testées:**
 - ✅ Vérification date_fin > date_debut
 - ✅ Détection des chevauchements (pas de double-réservation)
-- ✅ Calcul automatique du prix_total
 - ✅ Statut par défaut "en_attente"
 - ✅ Champs JSON (equipements_supplementaires) sauvegardés
 
@@ -253,19 +249,17 @@ Content-Type: application/json
 
 {
   "capacite": 30,
-  "prix_heure": 45
 }
 ```
 
 **Résultat:** ✅ **SUCCÈS**
 - ID: 13
 - Capacité MAJ: 25 → 30 personnes
-- <!-- Prix MAJ: 40€/h → 45€/h -->
 
 **Validations testées:**
 - ✅ ROLES_ROOM_UPDATE remplacé par tableau ["admin", "responsable"]
 - ✅ Modification partielle fonctionnelle
-- ✅ Champs supplémentaires ajoutés (prix_heure, description, statut)
+- ✅ Champs supplémentaires ajoutés (description, statut)
 
 ---
 
@@ -377,7 +371,7 @@ router.post("/", authMiddleware, verifyRole(["admin", "responsable"]), async (re
 ```
 
 **Fonctionnalités:**
-- Validation champs requis (nom, capacite, prix_heure)
+- Validation champs requis (nom, capacite)
 - Assignation automatique responsable_id si absent
 - Support champs JSON (equipements)
 
@@ -391,14 +385,12 @@ router.post("/", authMiddleware, verifyRole(["admin", "responsable"]), async (re
 router.post("/", authMiddleware, async (req, res) => {
   // Validation date_fin > date_debut
   // Vérification chevauchements
-  // Calcul automatique prix_total
   // Création réservation statut 'en_attente'
 });
 ```
 
 **Fonctionnalités:**
 - Détection chevauchements de réservations
-- <!-- Calcul prix automatique: durée × prix_heure -->
 - Support champs JSON (equipements_supplementaires)
 
 ---
@@ -407,7 +399,7 @@ router.post("/", authMiddleware, async (req, res) => {
 **Problème:** Utilisait `ROLES_ROOM_UPDATE` (non défini) et ne supportait que 3 champs  
 **Solution:**
 - Remplacé par `["admin", "responsable"]`
-- Ajout champs: `prix_heure`, `description`, `statut`
+- Ajout champs: `description`, `statut`
 
 ```javascript
 // ❌ AVANT
@@ -421,7 +413,6 @@ verifyRole(["admin", "responsable"])
 if (nom) salle.nom = nom;
 if (capacite) salle.capacite = capacite;
 if (responsable_id) salle.responsable_id = responsable_id;
-if (prix_heure) salle.prix_heure = prix_heure; // NOUVEAU
 if (description) salle.description = description; // NOUVEAU
 if (statut) salle.statut = statut; // NOUVEAU
 ```
@@ -468,7 +459,6 @@ if (statut) salle.statut = statut; // NOUVEAU
 - ✅ Validations Joi sur les entrées
 - ✅ Contraintes de clés étrangères respectées
 - ✅ Détection des chevauchements de réservations
-- <!-- ✅ Calcul automatique des prix -->
 - ✅ Champs JSON correctement sauvegardés/récupérés
 
 ### Audit

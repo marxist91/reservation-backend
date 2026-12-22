@@ -1,6 +1,4 @@
 "use strict";
-const { Model } = require("sequelize");
-
 module.exports = (sequelize, DataTypes) => {
   const Notification = sequelize.define("Notification", {
     user_id: {
@@ -24,6 +22,13 @@ module.exports = (sequelize, DataTypes) => {
     lu: {
       type: DataTypes.BOOLEAN,
       defaultValue: false,
+    },
+    support_ticket_id: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: { model: 'support_tickets', key: 'id' },
+      onUpdate: 'CASCADE',
+      onDelete: 'SET NULL'
     },
     reservation_id: {
       type: DataTypes.INTEGER,

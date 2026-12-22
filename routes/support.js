@@ -1,8 +1,12 @@
 const express = require('express');
 const router = express.Router();
+const { fn, col } = require('sequelize');
+const logger = require('../helpers/logger');
 const authMiddleware = require('../middlewares/authMiddleware');
 const verifyRole = require('../middlewares/verifyRole');
+const { supportTicketCreationLimiter } = require('../middlewares/rateLimits');
 const { User, Notification, SupportTicket } = require('../models');
+const { validators } = require('../middleware/validation');
 
 
 // Constante pour les admins seulement
@@ -17,7 +21,7 @@ const ROLES_ADMIN = ['admin'];
  *     security:
  *       - bearerAuth: []
  */
-router.post('/tickets', authMiddleware, async (req, res) => {
+router.post('/tickets', authMiddleware, supportTicketCreationLimiter, validators.validateCreateSupportTicket, async (req, res) => {
   try {
     const { subject, category, message, priority } = req.body;
     const userId = req.user.id;
@@ -54,13 +58,14 @@ router.post('/tickets', authMiddleware, async (req, res) => {
       await Notification.create({
         user_id: admin.id,
         type: 'support_ticket',
+        support_ticket_id: ticket.id,
         titre: `Nouveau signalement: ${subject}`,
         message: `${user.prenom} ${user.nom} a signalé un problème: ${message.substring(0, 100)}${message.length > 100 ? '...' : ''}`,
         lu: false
       });
     }
 
-    console.log(`📩 Nouveau ticket de support #${ticket.id} créé par ${user.email}`);
+    logger.info('Ticket de support créé', { ticketId: ticket.id, userId: user.id });
 
     res.status(201).json({
       message: 'Votre signalement a été envoyé avec succès. Un administrateur vous répondra bientôt.',
@@ -128,7 +133,7 @@ router.get('/tickets', authMiddleware, async (req, res) => {
  *   get:
  *     summary: Récupérer un ticket spécifique
  */
-router.get('/tickets/:id', authMiddleware, async (req, res) => {
+router.get('/tickets/:id', authMiddleware, validators.validateId, async (req, res) => {
   try {
     const ticketId = parseInt(req.params.id);
     const userId = req.user.id;
@@ -169,13 +174,13 @@ router.get('/tickets/:id', authMiddleware, async (req, res) => {
  *   post:
  *     summary: Répondre à un ticket (admin)
  */
-router.post('/tickets/:id/respond', authMiddleware, verifyRole(ROLES_ADMIN), async (req, res) => {
+router.post('/tickets/:id/respond', authMiddleware, verifyRole(ROLES_ADMIN), validators.validateId, validators.validateSupportResponse, async (req, res) => {
   try {
     const ticketId = parseInt(req.params.id);
-    const { response, close_ticket } = req.body;
+    const { response, close_ticket, resolve_ticket } = req.body;
     const adminId = req.user.id;
 
-    console.log('📩 Réponse ticket:', { ticketId, response: response?.substring(0, 50), adminId });
+    logger.info('Réponse à un ticket demandée', { ticketId, responseLength: response.length, adminId });
 
     const ticket = await SupportTicket.findByPk(ticketId);
     
@@ -215,13 +220,14 @@ router.post('/tickets/:id/respond', authMiddleware, verifyRole(ROLES_ADMIN), asy
     // Mettre à jour le ticket
     await ticket.update({
       responses: currentResponses,
-      status: close_ticket ? 'closed' : 'in_progress'
+      status: resolve_ticket ? 'resolved' : close_ticket ? 'closed' : ticket.status === 'open' ? 'in_progress' : ticket.status
     });
 
     // Notifier l'utilisateur
     await Notification.create({
       user_id: ticket.user_id,
       type: 'support_response',
+      support_ticket_id: ticket.id,
       titre: `Réponse à votre signalement: ${ticket.subject}`,
       message: `Un administrateur a répondu: ${response.substring(0, 100)}${response.length > 100 ? '...' : ''}`,
       lu: false
@@ -252,7 +258,23 @@ router.post('/tickets/:id/respond', authMiddleware, verifyRole(ROLES_ADMIN), asy
  *   put:
  *     summary: Fermer un ticket
  */
-router.put('/tickets/:id/close', authMiddleware, async (req, res) => {
+router.put('/tickets/:id/status', authMiddleware, verifyRole(ROLES_ADMIN), validators.validateId, async (req, res) => {
+  const { status } = req.body;
+  if (!['open', 'in_progress', 'resolved', 'closed'].includes(status)) {
+    return res.status(400).json({ error: 'Statut de signalement invalide' });
+  }
+  try {
+    const ticket = await SupportTicket.findByPk(Number(req.params.id));
+    if (!ticket) return res.status(404).json({ error: 'Ticket non trouvé' });
+    await ticket.update({ status });
+    return res.json({ message: 'Statut mis à jour', ticket: ticket.toJSON() });
+  } catch (error) {
+    logger.error('Erreur mise à jour statut support', { error: error.message });
+    return res.status(500).json({ error: 'Impossible de mettre à jour le statut' });
+  }
+});
+
+router.put('/tickets/:id/close', authMiddleware, validators.validateId, async (req, res) => {
   try {
     const ticketId = parseInt(req.params.id);
     const userId = req.user.id;
@@ -289,24 +311,23 @@ router.put('/tickets/:id/close', authMiddleware, async (req, res) => {
  */
 router.get('/stats', authMiddleware, verifyRole(ROLES_ADMIN), async (req, res) => {
   try {
-    const allTickets = await SupportTicket.findAll();
-    
-    const stats = {
-      total: allTickets.length,
-      open: allTickets.filter(t => t.status === 'open').length,
-      in_progress: allTickets.filter(t => t.status === 'in_progress').length,
-      resolved: allTickets.filter(t => t.status === 'resolved').length,
-      closed: allTickets.filter(t => t.status === 'closed').length,
-      by_category: {},
-      by_priority: {}
-    };
-
-    // Compter par catégorie et priorité
-    allTickets.forEach(t => {
-      stats.by_category[t.category] = (stats.by_category[t.category] || 0) + 1;
-      stats.by_priority[t.priority] = (stats.by_priority[t.priority] || 0) + 1;
+    const groups = await SupportTicket.findAll({
+      attributes: ['status', 'category', 'priority', [fn('COUNT', col('id')), 'count']],
+      group: ['status', 'category', 'priority'],
+      raw: true
     });
-
+    const stats = {
+      total: 0, open: 0, in_progress: 0, resolved: 0, closed: 0,
+      by_category: Object.create(null),
+      by_priority: Object.create(null)
+    };
+    for (const row of groups) {
+      const n = Number(row.count);
+      stats.total += n;
+      if (['open', 'in_progress', 'resolved', 'closed'].includes(row.status)) stats[row.status] += n;
+      stats.by_category[row.category] = (stats.by_category[row.category] || 0) + n;
+      stats.by_priority[row.priority] = (stats.by_priority[row.priority] || 0) + n;
+    }
     res.json(stats);
   } catch (error) {
     console.error('Erreur stats support:', error);

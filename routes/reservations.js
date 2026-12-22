@@ -1,78 +1,91 @@
 ﻿const express = require("express");
 const router = express.Router();
-const fs = require("fs");
 
-const { Reservation, User, Room, Notification, History, Department } = require("../models");
+const { Reservation, User, Room, Notification, History, Department, Setting, ProposedAlternative, sequelize } = require("../models");
 const { Op } = require("sequelize");
+const { startsDuring, weekDates, dayKey, timeKey, readSlots } = require('../utils/bookingRange');
 const authMiddleware = require("../middlewares/authMiddleware");
 const verifyRole = require("../middlewares/verifyRole");
-const autoAudit = require("../middlewares/autoAudit");
-
 const verifyMinimumRole = require("../middlewares/verifyMinimumRole");
-const { horairesValides, dureeMinimale } = require("../utils/validations");
-const {RESERVATION_STATUTS, ROLES_RESERVATION_VALIDATION} = require("../constants/permissions");
+const {ROLES_RESERVATION_VALIDATION} = require("../constants/permissions");
 const { ROLES_ROOM_VIEW,ROLES_RESERVATION_VIEW , } = require("../constants/permissions");
-const emailService = require("../services/emailService");
+const { enqueue, queueDecision } = require('../services/bookingEmails');
+const logger = require('../helpers/logger');
+const { withDevelopmentDetails } = require('../utils/publicError');
+const { validators } = require('../middleware/validation');
 const sendNotification = require("../utils/sendNotification");
-const ACTIONS = require("../constants/actions");
-
 const safeResponse = require("../utils/safeResponse");
+const { bookingReceipt, replay } = require('../utils/bookingReceipt');
+const { trackWrite, unavailable, isDatabaseOutage } = require('../services/continuity');
+const {
+  ReservationIntegrityError,
+  parseLomeDateTime,
+  validateBookingWindow,
+  BOOKING_TRANSACTION,
+  lockBookableRoom,
+  findReservationConflict,
+  resolveDepartmentId
+} = require("../utils/reservationIntegrity");
+const {
+  ReservationTransitionError,
+  assertReservationTransition
+} = require("../utils/reservationStatus");
 
-// 📋 Route publique - Liste de TOUTES les réservations (pour page d'accueil)
-router.get("/all-public", async (req, res) => {
+const RESERVATION_EDITABLE_FIELDS = [
+  "motif",
+  "nombre_participants",
+  "equipements_supplementaires",
+  "department_id",
+  "commentaire_admin"
+];
+
+const pickFields = (source, fields) => Object.fromEntries(
+  fields.filter((field) => source?.[field] !== undefined).map((field) => [field, source[field]])
+);
+
+// Calendrier public : uniquement les réservations validées.
+router.get("/all-public", validators.validateReservationListQuery, async (req, res) => {
   const { date, room_id } = req.query;
 
-  const filtre = {}; // Pas de filtre sur le statut - afficher TOUTES les réservations
+  const filtre = {
+    statut: "validee"
+  };
   
-  if (date) {
-    const startOfDay = new Date(date);
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date(date);
-    endOfDay.setHours(23, 59, 59, 999);
-    
-    filtre.date_debut = {
-      [Op.between]: [startOfDay, endOfDay]
-    };
-  }
+  if (date) filtre.date_debut = startsDuring(date);
   if (room_id) filtre.room_id = room_id;
 
   try {
     const reservations = await Reservation.findAll({
-      where: Object.keys(filtre).length > 0 ? filtre : undefined,
+      where: filtre,
+      attributes: ['id', 'room_id', 'date_debut', 'date_fin', 'statut', 'motif', 'group_id'],
       include: [
         { model: Room, as: "salle", attributes: ["id", "nom", "statut"] },
-        { model: User, as: "utilisateur", attributes: ["id", "nom", "prenom"] }
+        { model: Department, as: "department", attributes: ["name"], required: false }
       ],
-      order: [["date_debut", "ASC"]]
+      order: [["date_debut", "ASC"], ["id", "ASC"]],
+      raw: true,
+      nest: true
     });
-
-    console.log(`📊 Route /all-public: ${reservations.length} réservations trouvées`);
-    console.log('📋 Statuts:', reservations.map(r => r.statut).filter((v, i, a) => a.indexOf(v) === i));
 
     const data = reservations.map(r => ({
       id: r.id,
-      user_id: r.user_id,
       room_id: r.room_id,
-      date: r.date,
+      date: dayKey(r.date_debut),
       date_debut: r.date_debut,
       date_fin: r.date_fin,
-      heure_debut: r.heure_debut,
-      heure_fin: r.heure_fin,
+      heure_debut: timeKey(r.date_debut),
+      heure_fin: timeKey(r.date_fin),
       statut: r.statut,
       motif: r.motif,
       group_id: r.group_id,
-      rejection_reason: r.rejection_reason,
-      salle: r.salle,
-      utilisateur: r.utilisateur
+      salle: r.salle?.id == null ? null : r.salle,
+      department: r.department?.name == null ? null : r.department
     }));
 
     return res.json({ data });
   } catch (error) {
     console.error("Erreur GET /api/reservations/all-public :", error);
-    return res.status(500).json({
-      error: "Erreur serveur",
-      message: error.message
-    });
+    return res.status(500).json(withDevelopmentDetails({ error: "Erreur serveur" }, error));
   }
 });
 
@@ -125,69 +138,40 @@ router.get("/all-public", async (req, res) => {
  *       403:
  *         description: Permissions insuffisantes
  */
-router.get("/occupation", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+// Conserver le calcul historique sur les repères horaires entiers de 07 h à 19 h.
+const markers = Array.from({ length: 13 }, (_, i) => String(i + 7).padStart(2, '0') + ':00');
+const occupancyRate = (count, rooms = 1) => Math.round(100 * count / (rooms * markers.length)) + '%';
+
+async function occupancyByRoom(date, days, statut) {
+  const rows = await readSlots(Reservation, date, days, statut);
+  const totals = new Map();
+  for (const row of rows) {
+    const start = markers.indexOf(timeKey(row.date_debut));
+    const end = markers.indexOf(timeKey(row.date_fin));
+    if (start === -1 || end === -1) continue;
+    const key = row.room_id + '/' + dayKey(row.date_debut);
+    totals.set(key, (totals.get(key) || 0) + end - start);
+  }
+  return (roomId, day) => totals.get(roomId + '/' + day) || 0;
+}
+
+router.get("/occupation", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateDateStatusQuery, async (req, res) => {
   const { date, statut } = req.query;
   const dateCible = date || new Date().toISOString().slice(0, 10);
 
-  // �??� creneaux d'ouverture configurés
-  const heuresOuvertes = [
-    "07:00","08:00","09:00", "10:00", "11:00", "12:00",
-    "13:00", "14:00", "15:00", "16:00", "17:00","18:00","19:00"
-  ];
-  const totalcreneaux = heuresOuvertes.length;
-
   try {
-    const rooms = await Room.findAll();
-    const stats = [];
-
-    for (const room of rooms) {
-      const filtre = {
-        room_id: room.id,
-        date: dateCible
+    const rooms = await Room.findAll({ attributes: ['id', 'nom', 'capacite'], raw: true });
+    const occupied = await occupancyByRoom(dateCible, 1, statut);
+    return res.json(rooms.map(room => {
+      const count = occupied(room.id, dateCible);
+      return {
+        id: room.id, nom: room.nom, capacite: room.capacite, date: dateCible,
+        statut: statut || 'tous', creneaux_disponibles: markers.length,
+        creneaux_occupés: count, taux_occupation: occupancyRate(count)
       };
-
-      // a?? Appliquer le filtre sur le statut si fourni
-      if (statut) {
-        if (!RESERVATION_STATUTS.includes(statut)) {
-          return res.status(400).json({
-            error: `a?? Statut invalide. Autorisés : ${RESERVATION_STATUTS.join(", ")}`
-          });
-        }
-        filtre.statut = statut;
-      }
-
-      const reservations = await Reservation.findAll({
-        where: filtre,
-        attributes: ["heure_debut", "heure_fin"]
-      });
-
-      let creneauxOccupés = 0;
-
-      for (const r of reservations) {
-        const idxDebut = heuresOuvertes.indexOf(r.heure_debut);
-        const idxFin = heuresOuvertes.indexOf(r.heure_fin);
-        if (idxDebut !== -1 && idxFin !== -1) {
-          creneauxOccupés += idxFin - idxDebut;
-        }
-      }
-
-      const taux = totalcreneaux === 0 ? 0 : Math.round((creneauxOccupés / totalcreneaux) * 100);
-
-      stats.push({
-        id: room.id,
-        nom: room.nom,
-        capacite: room.capacite,
-        date: dateCible,
-        statut: statut || "tous",
-        creneaux_disponibles: totalcreneaux,
-        creneaux_occupés: creneauxOccupés,
-        taux_occupation: `${taux}%`
-      });
-    }
-
-    return res.json(stats);
+    }));
   } catch (error) {
-    console.error("a�? Erreur GET /api/reservations/occupation :", error);
+    console.error("Erreur GET /api/reservations/occupation :", error);
     return res.status(500).json({ error: "Erreur serveur" });
   }
 });
@@ -237,11 +221,48 @@ router.get("/occupation", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (re
  *       500:
  *         description: Erreur serveur
  */
-router.put( "/validate/:id",authMiddleware, verifyRole(ROLES_RESERVATION_VALIDATION), async (req, res) => {
+router.put( "/validate/:id", authMiddleware, verifyRole(ROLES_RESERVATION_VALIDATION), validators.validateId, validators.validateReservationDecision, async (req, res) => {
     const { id } = req.params;
     const { action, rejection_reason, proposed_alternative } = req.body; // 'valider' ou 'refuser', avec option d'alternative
 
+    if (!['valider', 'refuser'].includes(action)) {
+      return res.status(400).json({ error: "Action invalide : utilisez 'valider' ou 'refuser'" });
+    }
+    if (action === 'refuser' && (!rejection_reason || rejection_reason.trim() === '')) {
+      return res.status(400).json({ error: "Le motif du refus est obligatoire" });
+    }
+
+    const targetStatus = action === 'refuser' ? 'rejetee' : 'validee';
+    const hasAlternative = Boolean(
+      proposed_alternative &&
+      proposed_alternative.proposed_room_id &&
+      proposed_alternative.proposed_date_debut &&
+      proposed_alternative.proposed_date_fin
+    );
+    if (proposed_alternative && !hasAlternative) {
+      return res.status(400).json({ error: "La proposition alternative est incomplète" });
+    }
+
+    let transaction;
+
     try {
+      // Même ordre que la création : salle d'abord, réservation ensuite.
+      // La lecture initiale ne prend aucun verrou et sera revérifiée plus bas.
+      const target = await Reservation.findByPk(id, { attributes: ['id', 'room_id'] });
+      if (!target) return res.status(404).json({ error: 'Réservation introuvable' });
+      transaction = await sequelize.transaction(BOOKING_TRANSACTION);
+      // Pour deux propositions croisées, toujours verrouiller les salles dans le même ordre.
+      const roomIds = new Set([target.room_id]);
+      if (action === 'refuser' && hasAlternative) roomIds.add(proposed_alternative.proposed_room_id);
+      let alternativeRoom;
+      for (const roomId of [...roomIds].sort((a, b) => a - b)) {
+        if (hasAlternative && action === 'refuser' && roomId === proposed_alternative.proposed_room_id) {
+          alternativeRoom = await lockBookableRoom({ Room, roomId, transaction });
+        } else {
+          const room = await Room.findByPk(roomId, { transaction, lock: transaction.LOCK.UPDATE });
+          if (!room) throw new ReservationIntegrityError('Salle introuvable', 404);
+        }
+      }
       // Récupérer la réservation avec les relations pour les notifications
       const reservation = await Reservation.findByPk(id, {
         include: [
@@ -255,151 +276,209 @@ router.put( "/validate/:id",authMiddleware, verifyRole(ROLES_RESERVATION_VALIDAT
             as: "salle", 
             attributes: ["id", "nom"] 
           }
-        ]
+        ],
+        transaction,
+        lock: transaction.LOCK.UPDATE
       });
 
       if (!reservation) {
+        await transaction.rollback();
         return res.status(404).json({ error: "🚫 Réservation introuvable" });
       }
 
-      // Gérer l'action (valider ou refuser)
+      if (reservation.room_id !== target.room_id) {
+        throw new ReservationIntegrityError('La salle a changé pendant la décision. Veuillez réessayer.', 409);
+      }
+
+      const previousStatus = reservation.statut;
+      const decisionDate = new Date();
+      assertReservationTransition(previousStatus, targetStatus);
+
       if (action === 'refuser') {
-        // Validation : le motif du refus est obligatoire
-        if (!rejection_reason || rejection_reason.trim() === '') {
-          return res.status(400).json({ 
-            error: "Le motif du refus est obligatoire" 
+        reservation.statut = "rejetee";
+        reservation.rejection_reason = rejection_reason.trim();
+
+        if (hasAlternative) {
+          const proposedStart = new Date(proposed_alternative.proposed_date_debut);
+          const proposedEnd = new Date(proposed_alternative.proposed_date_fin);
+          if (Number.isNaN(proposedStart.getTime()) || Number.isNaN(proposedEnd.getTime()) || proposedEnd <= proposedStart) {
+            await transaction.rollback();
+            return res.status(400).json({ error: "Le créneau alternatif est invalide" });
+          }
+
+          validateBookingWindow({
+            startDateTime: proposedStart, endDateTime: proposedEnd,
+            settings: await Setting.findOne({ transaction })
           });
+          if (reservation.nombre_participants > alternativeRoom.capacite) {
+            throw new ReservationIntegrityError('Capacité insuffisante pour cette proposition.');
+          }
+          if (reservation.room_id === proposed_alternative.proposed_room_id &&
+              +proposedStart === +reservation.date_debut && +proposedEnd === +reservation.date_fin) {
+            throw new ReservationIntegrityError('Choisissez une autre salle ou un autre créneau.');
+          }
+          const occupied = await findReservationConflict({
+            Reservation, roomId: proposed_alternative.proposed_room_id,
+            startDateTime: proposedStart, endDateTime: proposedEnd, transaction,
+            excludeId: reservation.id
+          });
+          if (occupied) throw new ReservationIntegrityError('Ce créneau alternatif est déjà occupé.', 409);
+
+          await ProposedAlternative.create({
+            original_reservation_id: reservation.id,
+            proposed_room_id: proposed_alternative.proposed_room_id,
+            proposed_date_debut: proposedStart,
+            proposed_date_fin: proposedEnd,
+            motif: proposed_alternative.motif || 'Salle alternative proposée',
+            proposed_by: req.user.id,
+            status: 'pending'
+          }, { transaction });
         }
 
-        reservation.statut = "rejetee";
-        reservation.rejection_reason = rejection_reason;
-        await reservation.save();
+        await reservation.save({ transaction });
+        await History.create({
+          user_id: req.user.id,
+          type: 'REFUS',
+          action: 'Refus de réservation',
+          description: `La réservation a été refusée par ${req.user.nom || 'un responsable'}. Motif: ${rejection_reason.trim()}`,
+          reservation_id: reservation.id,
+          details: {
+            ancien_statut: previousStatus,
+            nouveau_statut: 'rejetee',
+            motif_refus: rejection_reason.trim(),
+            alternative_proposee: hasAlternative,
+            decideur_id: req.user.id,
+            decide_le: decisionDate.toISOString()
+          }
+        }, { transaction });
 
-        // Répondre immédiatement au client
+        await History.create({
+          user_id: reservation.user_id,
+          type: 'REFUS',
+          action: 'Refus reçu',
+          description: `Votre réservation a été refusée par ${req.user.nom || 'un responsable'}. Motif: ${rejection_reason.trim()}`,
+          reservation_id: reservation.id,
+          details: {
+            ancien_statut: previousStatus,
+            nouveau_statut: 'rejetee',
+            motif_refus: rejection_reason.trim(),
+            decideur_id: req.user.id,
+            decideur_nom: req.user.nom,
+            decide_le: decisionDate.toISOString()
+          }
+        }, { transaction });
+
+        await Notification.create({
+          user_id: reservation.user_id,
+          type: hasAlternative ? 'alternative_proposed' : 'reservation_rejected',
+          titre: hasAlternative ? 'Proposition de salle alternative' : 'Réservation refusée',
+          message: hasAlternative
+            ? 'Votre réservation a été refusée. Une salle alternative vous a été proposée.'
+            : `Votre réservation pour la salle "${reservation.salle?.nom || 'N/A'}" a été refusée. Motif: ${rejection_reason.trim()}`,
+          reservation_id: reservation.id,
+          lu: false
+        }, { transaction });
+
+        if (!hasAlternative) await queueDecision(transaction, reservation, 'rejected');
+        await transaction.commit();
+
         res.json({ 
           success: true, 
           updated: reservation,
-          alternative_proposed: !!proposed_alternative,
-          message: proposed_alternative ? "Réservation refusée avec proposition alternative" : "Réservation refusée avec succès"
+          alternative_proposed: hasAlternative,
+          message: hasAlternative ? "Réservation refusée avec proposition alternative" : "Réservation refusée avec succès"
         });
 
-        // --- NOTIFICATIONS EN ARRIÈRE-PLAN ---
-        setImmediate(async () => {
-          try {
-            // Si une salle alternative est proposée
-            if (proposed_alternative && proposed_alternative.proposed_room_id && proposed_alternative.proposed_date_debut && proposed_alternative.proposed_date_fin) {
-              const { ProposedAlternative } = require('../models');
-              
-              await ProposedAlternative.create({
-                original_reservation_id: reservation.id,
-                proposed_room_id: proposed_alternative.proposed_room_id,
-                proposed_date_debut: proposed_alternative.proposed_date_debut,
-                proposed_date_fin: proposed_alternative.proposed_date_fin,
-                motif: proposed_alternative.motif || 'Salle alternative proposée',
-                proposed_by: req.user.id,
-                status: 'pending'
-              });
-
-              await Notification.create({
-                user_id: reservation.user_id,
-                type: 'alternative_proposed',
-                titre: 'Proposition de salle alternative',
-                message: `Votre réservation a été refusée. Une salle alternative vous a été proposée.`,
-                reservation_id: reservation.id,
-                lu: false
-              });
-            } else {
-              // Notification normale de refus sans alternative
-              await Notification.create({
-                user_id: reservation.user_id,
-                type: 'reservation_rejected',
-                titre: 'Réservation refusée',
-                message: `Votre réservation pour la salle "${reservation.salle?.nom || 'N/A'}" a été refusée. Motif: ${rejection_reason}`,
-                reservation_id: reservation.id,
-                lu: false
-              });
-
-              // Envoyer email de refus (sans bloquer)
-              emailService.sendReservationRejected(reservation.utilisateur, reservation, rejection_reason)
-                .then(() => console.log(`📧 Email de refus envoyé à ${reservation.utilisateur.email}`))
-                .catch(emailError => console.error("⚠️ Erreur envoi email de refus:", emailError.message));
-            }
-
-            // Créer historique
-            await History.create({
-              user_id: req.user.id,
-              type: 'REFUS',
-              action: 'Refus de réservation',
-              description: `La réservation a été refusée par ${req.user.nom || 'un administrateur'}. Motif: ${rejection_reason}`,
-              reservation_id: reservation.id,
-              details: { ancien_statut: 'en_attente', nouveau_statut: 'rejetee', motif_refus: rejection_reason, alternative_proposee: !!proposed_alternative }
-            });
-          } catch (bgError) {
-            console.error("⚠️ Erreur notifications arrière-plan:", bgError.message);
-          }
-        });
-        // --- FIN NOTIFICATIONS ---
         return;
       } else {
-        // Par défaut : validation
+        // Lecture courante sous verrou : ne pas réutiliser un ancien snapshot
+        // MySQL après l'attente d'une validation concurrente.
+        const conflict = await Reservation.findOne({
+          where: {
+            id: { [Op.ne]: reservation.id },
+            room_id: reservation.room_id,
+            statut: 'validee',
+            date_debut: { [Op.lt]: reservation.date_fin },
+            date_fin: { [Op.gt]: reservation.date_debut }
+          },
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (conflict) {
+          throw new ReservationIntegrityError('Cette salle possède déjà une réservation validée sur ce créneau.', 409);
+        }
         reservation.statut = "validee";
-        await reservation.save();
+        reservation.rejection_reason = null;
+        reservation.validee_par = req.user.id;
+        reservation.validee_le = decisionDate;
+        await reservation.save({ transaction });
 
-        // Répondre immédiatement au client
+        await History.create({
+          user_id: req.user.id,
+          type: 'VALIDATION',
+          action: 'Validation de réservation',
+          description: `La réservation a été validée par ${req.user.nom || 'un responsable'}.`,
+          reservation_id: reservation.id,
+          details: {
+            ancien_statut: previousStatus,
+            nouveau_statut: 'validee',
+            decideur_id: req.user.id,
+            decide_le: decisionDate.toISOString()
+          }
+        }, { transaction });
+
+        await History.create({
+          user_id: reservation.user_id,
+          type: 'VALIDATION',
+          action: 'Validation reçue',
+          description: `Votre réservation a été validée par ${req.user.nom || 'un responsable'}.`,
+          reservation_id: reservation.id,
+          details: {
+            ancien_statut: previousStatus,
+            nouveau_statut: 'validee',
+            validateur_id: req.user.id,
+            validateur_nom: req.user.nom,
+            decide_le: decisionDate.toISOString()
+          }
+        }, { transaction });
+
+        await Notification.create({
+          user_id: reservation.user_id,
+          type: 'reservation_validated',
+          titre: 'Réservation validée',
+          message: `Votre réservation pour la salle "${reservation.salle?.nom || 'N/A'}" a été validée.`,
+          reservation_id: reservation.id,
+          lu: false
+        }, { transaction });
+
+        await queueDecision(transaction, reservation, 'validated');
+        await transaction.commit();
+
         res.json({ 
           success: true, 
           updated: reservation,
           message: "Réservation validée avec succès"
         });
 
-        // --- NOTIFICATIONS EN ARRIÈRE-PLAN ---
-        setImmediate(async () => {
-          try {
-            // Créer notification en BDD
-            await Notification.create({
-              user_id: reservation.user_id,
-              type: 'reservation_validated',
-              titre: 'Réservation validée',
-              message: `Votre réservation pour la salle "${reservation.salle?.nom || 'N/A'}" a été validée.`,
-              reservation_id: reservation.id,
-              lu: false
-            });
-            console.log(`✅ Notification créée pour user ${reservation.user_id}`);
-
-            // Envoyer email de validation (sans bloquer)
-            emailService.sendReservationValidated(reservation.utilisateur, reservation)
-              .then(() => console.log(`📧 Email de validation envoyé à ${reservation.utilisateur.email}`))
-              .catch(emailError => console.error("⚠️ Erreur envoi email de validation:", emailError.message));
-
-            // Créer historique pour l'admin/responsable (valideur)
-            await History.create({
-              user_id: req.user.id,
-              type: 'VALIDATION',
-              action: 'Validation de réservation',
-              description: `La réservation a été validée par ${req.user.nom || 'un administrateur'}.`,
-              reservation_id: reservation.id,
-              details: { ancien_statut: 'en_attente', nouveau_statut: 'validee' }
-            });
-
-            // Créer historique pour l'utilisateur qui reçoit la validation
-            await History.create({
-              user_id: reservation.user_id,
-              type: 'VALIDATION',
-              action: 'Validation reçue',
-              description: `Votre réservation a été validée par ${req.user.nom || 'un administrateur'}.`,
-              reservation_id: reservation.id,
-              details: { ancien_statut: 'en_attente', nouveau_statut: 'validee', validateur_id: req.user.id, validateur_nom: req.user.nom }
-            });
-          } catch (bgError) {
-            console.error("⚠️ Erreur notifications arrière-plan:", bgError.message);
-          }
-        });
-        // --- FIN NOTIFICATIONS ---
         return;
       }
     } catch (error) {
+      if (transaction && !transaction.finished) {
+        await transaction.rollback();
+      }
+      if (isDatabaseOutage(error)) return unavailable(res);
+      if (error instanceof ReservationTransitionError) {
+        return res.status(error.statusCode).json({
+          error: error.message,
+          current_status: error.currentStatus,
+          target_status: error.targetStatus
+        });
+      }
+      if (error instanceof ReservationIntegrityError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
       console.error("⚠️ Erreur PUT /reservations/validate/:id :", error);
-      res.status(500).json({ error: "Erreur serveur" });
+      return res.status(500).json({ error: "Erreur serveur" });
     }
   }
 );
@@ -430,54 +509,20 @@ router.put( "/validate/:id",authMiddleware, verifyRole(ROLES_RESERVATION_VALIDAT
  *       200:
  *         description: Statistiques par rôle
  */
-router.get("/occupation/roles", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/occupation/roles", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateDateStatusQuery, async (req, res) => {
   const { date, statut } = req.query;
   const dateCible = date || new Date().toISOString().slice(0, 10);
 
-  const heuresOuvertes = [
-    "07:00","08:00","09:00", "10:00", "11:00", "12:00",
-    "13:00", "14:00", "15:00", "16:00", "17:00","18:00","19:00"
-  ];
-  const totalcreneaux = heuresOuvertes.length;
-
   try {
     const rooms = await Room.findAll({
-      include: {
-        model: User,
-        as: "responsable",
-        attributes: ["role"]
-      }
+      attributes: ['id', 'capacite'],
+      include: { model: User, as: 'responsable', attributes: ['role'] }
     });
-
+    const occupied = await occupancyByRoom(dateCible, 1, statut);
     const statsParRole = {};
-
     for (const room of rooms) {
       const role = room.responsable?.role;
       if (!role) continue;
-
-      const filtre = {
-        room_id: room.id,
-        date: dateCible
-      };
-
-      if (statut) {
-        filtre.statut = statut;
-      }
-
-      const reservations = await Reservation.findAll({
-        where: filtre,
-        attributes: ["heure_debut", "heure_fin"]
-      });
-
-      let creneauxOccupés = 0;
-      for (const r of reservations) {
-        const idxDebut = heuresOuvertes.indexOf(r.heure_debut);
-        const idxFin = heuresOuvertes.indexOf(r.heure_fin);
-        if (idxDebut !== -1 && idxFin !== -1) {
-          creneauxOccupés += idxFin - idxDebut;
-        }
-      }
-
       if (!statsParRole[role]) {
         statsParRole[role] = {
           rôle: role,
@@ -489,20 +534,18 @@ router.get("/occupation/roles", authMiddleware, verifyRole(ROLES_ROOM_VIEW), asy
 
       statsParRole[role].salles += 1;
       statsParRole[role].capacité_totale += room.capacite ?? 0;
-      statsParRole[role].occupation_creneaux += creneauxOccupés;
+      statsParRole[role].occupation_creneaux += occupied(room.id, dateCible);
     }
 
-    // �?�� Calcul des taux
+    // Calcul des taux
     for (const role in statsParRole) {
       const { salles, occupation_creneaux } = statsParRole[role];
-      const total = salles * totalcreneaux;
-      const taux = total > 0 ? Math.round((occupation_creneaux / total) * 100) : 0;
-      statsParRole[role].taux_occupation_moyen = `${taux}%`;
+      statsParRole[role].taux_occupation_moyen = occupancyRate(occupation_creneaux, salles);
     }
 
     return res.json(Object.values(statsParRole));
   } catch (error) {
-    console.error("a�? Erreur GET /api/reservations/occupation/roles :", error);
+    console.error("Erreur GET /api/reservations/occupation/roles :", error);
     return res.status(500).json({ error: "Erreur serveur" });
   }
 });
@@ -528,97 +571,54 @@ router.get("/occupation/roles", authMiddleware, verifyRole(ROLES_ROOM_VIEW), asy
  *       200:
  *         description: Statistiques hebdomadaires
  */
-router.get("/occupation/semaine", authMiddleware, verifyRole(ROLES_ROOM_VIEW), async (req, res) => {
+router.get("/occupation/semaine", authMiddleware, verifyRole(ROLES_ROOM_VIEW), validators.validateDateStatusQuery, async (req, res) => {
   const { statut } = req.query;
-  const aujourdHui = new Date();
-  const heuresOuvertes = [
-    "07:00","08:00","09:00", "10:00", "11:00", "12:00",
-    "13:00", "14:00", "15:00", "16:00", "17:00","18:00","19:00"
-  ];
-
+  const dates = weekDates();
   try {
-    const rooms = await Room.findAll();
-    const stats = [];
-
-    for (const room of rooms) {
-      const historique = [];
-
-      for (let i = 0; i < 7; i++) {
-        const d = new Date(aujourdHui);
-        d.setDate(aujourdHui.getDate() + i);
-        const dateStr = d.toISOString().slice(0, 10);
-
-        const conditions = {
-          room_id: room.id,
-          date: dateStr
-        };
-
-        if (statut) {
-          conditions.statut = statut;
-        }
-
-        const reservations = await Reservation.findAll({ where: conditions, attributes: ["heure_debut", "heure_fin"] });
-
-        let creneauxOccupés = 0;
-        for (const r of reservations) {
-          const idxDebut = heuresOuvertes.indexOf(r.heure_debut);
-          const idxFin = heuresOuvertes.indexOf(r.heure_fin);
-          if (idxDebut !== -1 && idxFin !== -1) {
-            creneauxOccupés += idxFin - idxDebut;
-          }
-        }
-
-        const totalcreneaux = heuresOuvertes.length;
-        const taux = totalcreneaux === 0 ? 0 : Math.round((creneauxOccupés / totalcreneaux) * 100);
-
-        historique.push({
-          date: dateStr,
-          creneaux_occupés: creneauxOccupés,
-          taux_occupation: `${taux}%`
-        });
-      }
-
-      stats.push({
-        id: room.id,
-        nom: room.nom,
-        capacite: room.capacite,
-        semaine: historique
-      });
-    }
-
-    return res.json(stats);
+    const rooms = await Room.findAll({ attributes: ['id', 'nom', 'capacite'], raw: true });
+    const occupied = await occupancyByRoom(dates[0], dates.length, statut);
+    return res.json(rooms.map(room => ({
+      id: room.id, nom: room.nom, capacite: room.capacite,
+      semaine: dates.map(date => {
+        const count = occupied(room.id, date);
+        return { date, creneaux_occupés: count, taux_occupation: occupancyRate(count) };
+      })
+    })));
   } catch (error) {
-    console.error("a�? Erreur GET /api/reservations/occupation/semaine :", error);
+    console.error("Erreur GET /api/reservations/occupation/semaine :", error);
     return res.status(500).json({ error: "Erreur serveur" });
   }
 });
 
-// �??� GET /api/reservations : Vue filtrée + pagination
-// �??� Statuts UX + classe CSS
+// GET /api/reservations : vue filtrée et pagination
+// Statuts UX et classe CSS
 const BADGES_STATUT = {
-  validée: { emoji: "�??� validée", css: "row-validée" },
-  en_attente: { emoji: "�??� en attente", css: "row-attente" },
-  annulée: { emoji: "�??� annulée", css: "row-annulée" }
+  validee: { emoji: "Validée", css: "row-validee" },
+  en_attente: { emoji: "En attente", css: "row-attente" },
+  annulee: { emoji: "Annulée", css: "row-annulee" },
+  rejetee: { emoji: "Refusée", css: "row-rejetee" },
+  terminee: { emoji: "Terminée", css: "row-terminee" }
 };
 
-// �??� Icônes par rôle
+// Libellés par rôle
 const ICONES_ROLE = {
-  admin: "�??�a?��??� admin",
-  responsable_salle: "�??�a?��??� responsable",
-  utilisateur: "�??� utilisateur",
-  chef_service: "�??�a?��??� chef de service"
+  admin: "Administrateur",
+  responsable: "Responsable",
+  user: "Utilisateur",
+  responsable_salle: "Responsable",
+  utilisateur: "Utilisateur",
+  chef_service: "Chef de service"
 };
 
-// �?�� Badge moment de la journée
+// Badge du moment de la journée
 const badgeCreneau = (h) => {
-  if (h >= "06:00" && h <= "12:00") return "�??? matin";
-  if (h >= "12:01" && h <= "18:00") return "�??? après-midi";
-  if (h >= "18:01") return "�??? soir";
-  return "a�? inconnu";
+  if (h >= "06:00" && h <= "12:00") return "Matin";
+  if (h >= "12:01" && h <= "18:00") return "Après-midi";
+  if (h >= "18:01") return "Soir";
+  return "Inconnu";
 };
 
-// a��️ Durée humaine
-//  Durée humaine
+// Durée humaine
 const calculerDurée = (debut, fin) => {
   if (!debut || !fin) return "N/A";
   
@@ -641,6 +641,26 @@ const calculerDurée = (debut, fin) => {
   const m = minutes % 60;
   return `${h > 0 ? `${h}h` : ""}${m > 0 ? `${m}min` : ""}` || "0min";
 };
+
+// L’espace personnel reste limité au compte connecté, y compris pour les gestionnaires.
+router.get('/mine', authMiddleware, verifyRole(ROLES_RESERVATION_VIEW), async (req, res) => {
+  try {
+    const rows = await Reservation.findAll({
+      where: { user_id: req.user.id },
+      attributes: ['id', 'user_id', 'room_id', 'date_debut', 'date_fin', 'date', 'heure_debut',
+        'heure_fin', 'motif', 'statut', 'nombre_participants', 'rejection_reason', 'group_id', 'createdAt', 'updatedAt'],
+      include: [
+        { model: Room, as: 'salle', attributes: ['id', 'nom'] },
+        { model: Department, as: 'department', attributes: ['id', 'name'] }
+      ],
+      order: [['date_debut', 'ASC'], ['id', 'ASC']]
+    });
+    return res.json(rows);
+  } catch (error) {
+    logger.error('Lecture des réservations personnelles impossible', { error });
+    return res.status(500).json({ error: 'Impossible de charger vos réservations.' });
+  }
+});
 
 /**
  * @swagger
@@ -672,30 +692,24 @@ const calculerDurée = (debut, fin) => {
  *       200:
  *         description: Liste des réservations
  */
-router.get("/all", authMiddleware, verifyRole(ROLES_RESERVATION_VIEW), async (req, res) => {
+router.get("/all", authMiddleware, verifyRole(ROLES_RESERVATION_VIEW), validators.validateReservationListQuery, async (req, res) => {
   const { date, room_id, statut } = req.query;
-
-  const filtre = {};
-  if (date) {
-    // Filtre sur la date de début (ignorer l'heure pour la comparaison de date)
-    const startOfDay = new Date(date);
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date(date);
-    endOfDay.setHours(23, 59, 59, 999);
-    
-    filtre.date_debut = {
-      [Op.between]: [startOfDay, endOfDay]
-    };
-  }
+  // Le calendrier du demandeur suit la visibilité publique. /mine garde tous ses statuts.
+  const globalView = ROLES_RESERVATION_VALIDATION.includes(req.user.role);
+  if (!globalView && statut && statut !== 'validee') return res.json([]);
+  const filtre = globalView ? {} : { statut: 'validee' };
+  if (date) filtre.date_debut = startsDuring(date);
   if (room_id) filtre.room_id = room_id;
   if (statut) filtre.statut = statut;
 
   try {
     const reservations = await Reservation.findAll({
-      where: Object.keys(filtre).length > 0 ? filtre : undefined,
+      where: filtre,
+      attributes: ['id', 'room_id', 'user_id', 'date_debut', 'date_fin', 'statut', 'motif', 'group_id',
+        'nombre_participants', 'rejection_reason', 'createdAt', 'updatedAt'],
       include: [
         { model: Room, as: "salle", attributes: ["id", "nom"] },
-        { model: User, as: "utilisateur", attributes: ["id", "nom", "prenom", "email", "role"] },
+        { model: User, as: "utilisateur", attributes: globalView ? ["id", "nom", "prenom", "email", "role"] : ["nom", "prenom"] },
         { model: Department, as: 'department', attributes: ['id', 'name'] }
       ],
       order: [["date_debut", "ASC"]]
@@ -710,6 +724,9 @@ router.get("/all", authMiddleware, verifyRole(ROLES_RESERVATION_VIEW), async (re
         user_id: r.user_id,
         room_id: r.room_id,
         date: r.date,
+        date_debut: r.date_debut,
+        date_fin: r.date_fin,
+        nombre_participants: r.nombre_participants,
         heure_debut: r.heure_debut,
         heure_fin: r.heure_fin,
         statut: r.statut,
@@ -733,14 +750,14 @@ router.get("/all", authMiddleware, verifyRole(ROLES_RESERVATION_VIEW), async (re
 
     return safeResponse(res, enrichies, 200, { 
       endpoint: "/api/reservations/list", 
-      user: req.user?.email 
+      userId: req.user?.id
     });
 
   } catch (error) {
-    console.error("a�? Erreur GET /api/reservations/list :", error);
+    console.error("Erreur GET /api/reservations/list :", error);
     return safeResponse(res, { error: "Erreur serveur" }, 500, {
       endpoint: "/api/reservations/list",
-      user: req.user?.email
+      userId: req.user?.id
     });
   }
 });
@@ -785,9 +802,6 @@ router.get("/all", authMiddleware, verifyRole(ROLES_RESERVATION_VIEW), async (re
  *               heure_fin:
  *                 type: string
  *                 format: time
- *               statut:
- *                 type: string
- *                 enum: [validée, en_attente, annulée]
  *               equipements_attribues:
  *                 type: array
  *                 items:
@@ -800,107 +814,102 @@ router.get("/all", authMiddleware, verifyRole(ROLES_RESERVATION_VIEW), async (re
  *       409:
  *         description: Conflit - salle déjà réservée
  */
-router.post("/create", authMiddleware, verifyMinimumRole("user"), async (req, res) => {
-  console.log("POST /create appelé - Body:", req.body);
-  const { room_id, date, heure_debut, heure_fin, statut, equipements_attribues, equipements_supplementaires, motif, nombre_participants, departement, department_id } = req.body;
+router.post("/create", authMiddleware, verifyMinimumRole("user"), validators.validateCreateReservation, trackWrite(async (req, res) => {
+  logger.info('Création de réservation demandée', { userId: req.user.id });
+  const { room_id, date, heure_debut, heure_fin, equipements_attribues, equipements_supplementaires, motif, description, nombre_participants, departement, department_id } = req.body;
   const user_id = req.user.id;
 
   try {
     if (!room_id || !date || !heure_debut || !heure_fin) {
-      console.log("âŒ ParamÃ¨tres manquants");
-      return res.status(400).json({ error: "ParamÃ¨tres requis manquants" });
+      console.log("Paramètres manquants");
+      return res.status(400).json({ error: "Paramètres requis manquants" });
     }
 
-    // Construction des objets Date
-    const startDateTime = new Date(`${date}T${heure_debut}`);
-    const endDateTime = new Date(`${date}T${heure_fin}`);
-
-    if (isNaN(startDateTime.getTime()) || isNaN(endDateTime.getTime())) {
-      console.log("âŒ Format de date invalide");
-      return res.status(400).json({ error: "Format de date ou d'heure invalide" });
-    }
+    // Les valeurs sont interprétées explicitement dans le fuseau de Lomé (UTC+0).
+    const startDateTime = parseLomeDateTime(date, heure_debut);
+    const endDateTime = parseLomeDateTime(date, heure_fin);
 
     if (endDateTime <= startDateTime) {
-      console.log("âŒ CrÃ©neau invalide");
+      console.log("Créneau invalide");
       return res.status(400).json({
-        error: "CrÃ©neau invalide : l'heure de fin doit Ãªtre aprÃ¨s l'heure de dÃ©but"
+        error: "Créneau invalide : l'heure de fin doit être après l'heure de début"
       });
     }
 
-    // VÃ©rification de la durÃ©e minimale (30 min)
+    // Vérification de la durée minimale (30 min)
     const durationMinutes = (endDateTime - startDateTime) / (1000 * 60);
     if (durationMinutes < 30) {
-      console.log("âŒ DurÃ©e trop courte");
+      console.log("Durée trop courte");
       return res.status(400).json({
-        error: "DurÃ©e trop courte : minimum 30 minutes requises"
+        error: "Durée trop courte : minimum 30 minutes requises"
       });
     }
 
-    // VÃ©rification des chevauchements
-    const chevauchement = await Reservation.findOne({
-      where: {
-        room_id,
-        statut: { [Op.ne]: 'annulee' },
-        [Op.or]: [
+    const result = await sequelize.transaction(BOOKING_TRANSACTION, async (transaction) => {
+      const receipt = await bookingReceipt(req, transaction);
+      if (receipt?.ids) return receipt;
+      const bookingSettings = await Setting.findOne({ transaction });
+      validateBookingWindow({ startDateTime, endDateTime, settings: bookingSettings });
+
+      const room = await lockBookableRoom({
+        Room,
+        roomId: room_id,
+        transaction,
+        participants: nombre_participants ?? 1
+      });
+
+      const chevauchement = await findReservationConflict({
+        Reservation,
+        roomId: room_id,
+        startDateTime,
+        endDateTime,
+        transaction
+      });
+
+      if (chevauchement) {
+        console.log("Chevauchement detecte avec reservation ID:", chevauchement.id);
+        const heureDebutExistante = new Date(chevauchement.date_debut).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+        const heureFinExistante = new Date(chevauchement.date_fin).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+        throw new ReservationIntegrityError(
+          "Ce creneau est deja reserve de " + heureDebutExistante + " a " + heureFinExistante + ". Veuillez choisir un autre horaire.",
+          409,
           {
-            date_debut: {
-              [Op.lt]: endDateTime
-            },
-            date_fin: {
-              [Op.gt]: startDateTime
-            }
+            id: chevauchement.id,
+            date_debut: chevauchement.date_debut,
+            date_fin: chevauchement.date_fin,
+            statut: chevauchement.statut
           }
-        ]
+        );
       }
-    });
 
-    if (chevauchement) {
-      console.log("Chevauchement detecte avec reservation ID:", chevauchement.id);
-      const heureDebutExistante = new Date(chevauchement.date_debut).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-      const heureFinExistante = new Date(chevauchement.date_fin).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-      return res.status(409).json({ 
-        error: "Ce creneau est deja reserve de " + heureDebutExistante + " a " + heureFinExistante + ". Veuillez choisir un autre horaire.",
-        conflict: {
-          id: chevauchement.id,
-          date_debut: chevauchement.date_debut,
-          date_fin: chevauchement.date_fin,
-          statut: chevauchement.statut
-        }
+      const departmentId = await resolveDepartmentId({
+        Department,
+        departmentId: department_id,
+        departmentName: departement,
+        transaction
       });
-    }
 
-    // Gérer le département (si fourni en texte ou as id)
-    let departmentId = null;
-    if (department_id) {
-      departmentId = department_id;
-    } else if (departement && departement.trim()) {
-      const [dep] = await require('../models').Department.findOrCreate({ where: { name: departement.trim() } });
-      departmentId = dep.id;
-    }
+      console.log("📝 Création de la réservation...");
+      const reservation = await Reservation.create({
+        user_id,
+        room_id,
+        date_debut: startDateTime,
+        date_fin: endDateTime,
+        statut: "en_attente",
+        equipements_supplementaires: equipements_attribues || equipements_supplementaires,
+        motif: description ? `${motif || "Réunion"}\n\n${description}` : (motif || "Réunion"),
+        nombre_participants: nombre_participants ?? 1,
+        department_id: departmentId
+      }, { transaction });
 
-    console.log("📝 Création de la réservation...");
-    const nouvelleReservation = await Reservation.create({
-      user_id,
-      room_id,
-      date_debut: startDateTime,
-      date_fin: endDateTime,
-      statut: statut ?? "en_attente",
-      equipements_supplementaires: equipements_attribues || equipements_supplementaires,
-      motif: motif || "Réunion",
-      nombre_participants: nombre_participants || 1,
-      department_id: departmentId
-    });
+      console.log("✅ Réservation créée:", reservation.id);
 
-    console.log("✅ Réservation créée:", nouvelleReservation.id);
-
-    // Loguer l'action dans l'historique (pour admin/user)
-    try {
       await History.create({
         user_id,
         type: 'CREATION',
         action: 'Création de réservation',
         description: `La réservation a été créée par ${req.user.nom || 'un utilisateur'}.`,
-        reservation_id: nouvelleReservation.id,
+        reservation_id: reservation.id,
         details: {
           room_id,
           date,
@@ -910,108 +919,41 @@ router.post("/create", authMiddleware, verifyMinimumRole("user"), async (req, re
           nombre_participants,
           departmentId
         }
+      }, { transaction });
+
+      // Les notifications internes sont durables dès la confirmation HTTP.
+      const roles = ['responsable', 'responsable_salle'];
+      if (!bookingSettings?.suppress_admin_if_responsable_notified) roles.push('admin');
+      const recipients = await User.findAll({
+        where: { role: { [Op.in]: roles } }, attributes: ['id', 'email'], transaction
       });
-    } catch (e) {
-      console.error('Erreur création historique (History.create) :', e);
-    }
-
-    // Répondre immédiatement au client AVANT d'envoyer les notifications
-    res.status(201).json({
-      message: "Réservation créée",
-      reservation: nouvelleReservation
-    });
-
-    // --- NOTIFICATIONS EN ARRIÈRE-PLAN (après réponse au client) ---
-    setImmediate(async () => {
-      try {
-        // LOGIQUE SIMPLIFIÉE:
-        // - TOUS les responsables reçoivent les notifications (pas seulement celui de la salle)
-        // - TOUS les admins aussi (sauf si setting suppress_admin_if_responsable_notified = true)
-        // - N'importe qui peut valider n'importe quelle salle
-
-        const { Setting } = require('../models');
-        let settings = null;
-        try { settings = await Setting.getSettings(); } catch(e){ console.warn('⚠️ Impossible de lire settings:', e && e.message); }
-
-        const createdReservationWithDetails = await Reservation.findByPk(nouvelleReservation.id, {
-          include: [
-            { model: Room, as: 'salle', attributes: ['id', 'nom'] },
-            { model: User, as: 'utilisateur', attributes: ['id', 'nom', 'prenom', 'email'] },
-            { model: require('../models').Department, as: 'department', attributes: ['id', 'name'] }
-          ]
-        });
-
-        // Rassembler les destinataires (IDs) et dédupliquer
-        const recipientIds = new Set();
-
-        // 1. Ajouter TOUS les responsables
-        const allResponsables = await User.findAll({ 
-          where: { role: { [Op.in]: ['responsable', 'responsable_salle'] } } 
-        });
-        for (const r of allResponsables) {
-          recipientIds.add(r.id);
-        }
-
-        // 2. Ajouter TOUS les admins (sauf si setting désactive)
-        if (!(settings && settings.suppress_admin_if_responsable_notified)) {
-          const admins = await User.findAll({ where: { role: 'admin' } });
-          for (const admin of admins) {
-            recipientIds.add(admin.id);
-          }
-        }
-
-        console.log(`📧 Notifications: ${recipientIds.size} destinataires (setting suppress_admin=${settings?.suppress_admin_if_responsable_notified})`);
-
-        // Créer une notification unique par destinataire
-        for (const recipientId of recipientIds) {
-          const recipient = await User.findByPk(recipientId);
-          const isAdmin = recipient && recipient.role === 'admin';
-          const titre = 'Nouvelle demande de réservation';
-
-          await Notification.create({
-            user_id: recipientId,
-            type: 'new_reservation',
-            titre,
-            message: `Nouvelle demande de réservation pour la salle ${createdReservationWithDetails.salle?.nom || `#${room_id}`} le ${date}.`,
-            reservation_id: nouvelleReservation.id,
-            lu: false
-          }).catch(e => console.warn('⚠️ Erreur création notification:', e.message));
-
-          // Envoyer email aux admins et responsables
-          if (recipient && recipient.email) {
-            try {
-              emailService.sendNewReservationToAdmins(recipient.email, {
-                userName: `${createdReservationWithDetails.utilisateur.prenom} ${createdReservationWithDetails.utilisateur.nom}`,
-                userEmail: createdReservationWithDetails.utilisateur.email,
-                roomName: createdReservationWithDetails.salle?.nom || `Salle #${room_id}`,
-                date: new Date(createdReservationWithDetails.date_debut).toLocaleDateString('fr-FR', { 
-                  weekday: 'long', 
-                  year: 'numeric', 
-                  month: 'long', 
-                  day: 'numeric' 
-                }),
-                startTime: new Date(createdReservationWithDetails.date_debut).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
-                endTime: new Date(createdReservationWithDetails.date_fin).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
-                motif: createdReservationWithDetails.motif || 'Non spécifié',
-                department: createdReservationWithDetails.department?.name || null
-              }).catch(emailError => console.error(`⚠️ Erreur envoi email à ${recipient.email}:`, emailError && emailError.message ? emailError.message : emailError));
-            } catch (e) {
-              console.warn('⚠️ Erreur envoi email:', e.message || e);
-            }
-          }
-        }
-        console.log("✅ Notifications envoyées en arrière-plan");
-      } catch (bgError) {
-        console.error("⚠️ Erreur notifications arrière-plan:", bgError.message);
+      if (recipients.length) {
+        await Notification.bulkCreate(recipients.map(recipient => ({
+          user_id: recipient.id, type: 'new_reservation', titre: 'Nouvelle demande de réservation',
+          message: `Nouvelle demande de réservation pour la salle ${room.nom || '#' + room_id} le ${date}.`,
+          reservation_id: reservation.id, lu: false
+        })), { transaction });
       }
+      await enqueue(transaction, reservation, 'created', recipients);
+      await receipt?.save([reservation.id]);
+      return { reservation };
     });
-    // --- FIN NOTIFICATIONS EN ARRIÈRE-PLAN ---
+
+    if (result.ids) return replay(res, result.ids);
+    res.status(201).json({ message: "Réservation créée", reservation: result.reservation });
   } catch (error) {
-    console.error("âŒ Erreur POST/api/reservations/create:", error.message);
+    if (error instanceof ReservationIntegrityError) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        ...(error.details ? { conflict: error.details } : {})
+      });
+    }
+    if (isDatabaseOutage(error)) return unavailable(res);
+    logger.error("Création de réservation impossible", error);
     console.error("Stack:", error.stack);
-    return res.status(500).json({ error: "Erreur serveur", details: error.message });
+    return res.status(500).json(withDevelopmentDetails({ error: "Erreur serveur" }, error));
   }
-});
+}));
 
 /**
  * @swagger
@@ -1059,13 +1001,13 @@ router.post("/create", authMiddleware, verifyMinimumRole("user"), async (req, re
  *       500:
  *         description: Erreur serveur
  */
-router.delete( "/delete/:id",authMiddleware,verifyRole("admin"),async (req, res) => {
+router.delete( "/delete/:id", authMiddleware, verifyRole("admin"), validators.validateId, async (req, res) => {
     try {
       const { id } = req.params;
       const reservation = await Reservation.findByPk(id);
 
       if (!reservation) {
-        return res.status(404).json({ error: "�??? Réservation introuvable" });
+        return res.status(404).json({ error: "Réservation introuvable" });
       }
 
       await reservation.destroy();
@@ -1090,7 +1032,7 @@ router.delete( "/delete/:id",authMiddleware,verifyRole("admin"),async (req, res)
 
       res.json({ success: true, deletedId: id });
     } catch (error) {
-      console.error("a�? Erreur DELETE /reservations/delete/:id :", error);
+      console.error("Erreur DELETE /reservations/delete/:id :", error);
       res.status(500).json({ error: "Erreur serveur" });
     }
   }
@@ -1153,14 +1095,14 @@ router.delete( "/delete/:id",authMiddleware,verifyRole("admin"),async (req, res)
  *       500:
  *         description: Erreur serveur
  */
-router.put("/assign/:id",authMiddleware,verifyRole("admin"),async (req, res) => {
+router.put("/assign/:id", authMiddleware, verifyRole("admin"), validators.validateId, validators.validateAssignResponsible, async (req, res) => {
     const { id } = req.params;
     const { responsable_id } = req.body;
 
     try {
       const reservation = await Reservation.findByPk(id);
       if (!reservation) {
-        return res.status(404).json({ error: "�??? Réservation introuvable" });
+        return res.status(404).json({ error: "Réservation introuvable" });
       }
 
       reservation.responsable_id = responsable_id;
@@ -1168,7 +1110,7 @@ router.put("/assign/:id",authMiddleware,verifyRole("admin"),async (req, res) => 
 
       res.json({ success: true, updated: reservation });
     } catch (error) {
-      console.error("a�? Erreur PUT /reservations/assign/:id :", error);
+      console.error("Erreur PUT /reservations/assign/:id :", error);
       res.status(500).json({ error: "Erreur serveur" });
     }
   }
@@ -1248,9 +1190,32 @@ router.put("/assign/:id",authMiddleware,verifyRole("admin"),async (req, res) => 
  */
 
 // PUT /api/reservations/update/:id - Modification avec notifications (MEDIUM)
-router.put("/update/:id",authMiddleware,verifyRole(ROLES_RESERVATION_VALIDATION),async (req, res) => {
+router.put("/update/:id", authMiddleware, verifyRole(ROLES_RESERVATION_VALIDATION), validators.validateId, validators.validateUpdateReservation, async (req, res) => {
     const { id } = req.params;
-    const { statut, ...autresChamps } = req.body;
+    const requestedFields = Object.keys(req.body || {});
+
+    if (requestedFields.includes("statut")) {
+      return res.status(400).json({
+        error: "Le statut doit être modifié avec la route de validation dédiée"
+      });
+    }
+
+    const forbiddenFields = requestedFields.filter(
+      (field) => !RESERVATION_EDITABLE_FIELDS.includes(field)
+    );
+    if (forbiddenFields.length > 0) {
+      return res.status(400).json({
+        error: "Certains champs ne peuvent pas être modifiés",
+        fields: forbiddenFields
+      });
+    }
+
+    if (requestedFields.length === 0) {
+      return res.status(400).json({ error: "Aucune modification autorisée fournie" });
+    }
+
+    const statut = undefined;
+    const autresChamps = pickFields(req.body, RESERVATION_EDITABLE_FIELDS);
 
     try {
       // Récupérer la réservation avec les relations
@@ -1271,11 +1236,11 @@ router.put("/update/:id",authMiddleware,verifyRole(ROLES_RESERVATION_VALIDATION)
 
       if (!reservation) {
         return res.status(404).json({ 
-          error: "�??? Réservation introuvable" 
+          error: "Réservation introuvable"
         });
       }
 
-      // �??�️ Capturer l'état avant modification pour l'audit
+      // Capturer l'état avant modification pour l'audit
       req.auditSnapshot = reservation.toJSON();
 
       // Sauvegarder les valeurs actuelles pour les notifications
@@ -1301,14 +1266,14 @@ router.put("/update/:id",authMiddleware,verifyRole(ROLES_RESERVATION_VALIDATION)
       let historyAction = "Mise à jour";
       let historyType = "MODIFICATION";
 
-      // �??� Notification pour changement de statut
+      // Notification pour changement de statut
       if (statut && statut !== ancienStatut) {
-        const messageStatut = `�??? Bonjour ${utilisateur.nom},
+        const messageStatut = `Bonjour ${utilisateur.nom},
 
 Votre réservation pour "${salle.nom}" le ${reservation.date} à ${reservation.heure_debut} a été ${statut}.
 
 Statut précédent : ${ancienStatut}
-�??? Modifiée le ${new Date().toLocaleString()}`;
+Modifiée le ${new Date().toLocaleString("fr-FR", { timeZone: "Africa/Lome" })}`;
 
         notifications.push({
           type: 'status_change',
@@ -1317,10 +1282,11 @@ Statut précédent : ${ancienStatut}
         });
 
         // Log spécifique pour les changements de statut
-        fs.appendFileSync(
-          "logs/reservation_notifications.log", 
-          `${new Date().toISOString()} | user:${utilisateur.email} | statut:${statut} | id:${reservation.id}\n`
-        );
+        logger.info('Changement de statut de réservation', {
+          reservationId: reservation.id,
+          previousStatus: ancienStatut,
+          newStatus: statut
+        });
 
         // --- AJOUT: Notification BDD et Historique ---
         let notifType = 'status_change';
@@ -1331,7 +1297,7 @@ Statut précédent : ${ancienStatut}
             notifTitre = 'Réservation annulée';
             historyType = 'ANNULATION';
             historyAction = 'Annulation de réservation';
-        } else if (statut === 'validée') {
+        } else if (statut === 'validee') {
             notifType = 'reservation_validated';
             notifTitre = 'Réservation validée';
             historyType = 'VALIDATION';
@@ -1361,16 +1327,16 @@ Statut précédent : ${ancienStatut}
 
       }
 
-      // �??� Notification pour changement de date
+      // Notification pour changement de date
       if (autresChamps.date && autresChamps.date !== ancienneDate) {
-        const messageDate = `�??? Bonjour ${utilisateur.nom},
+        const messageDate = `Bonjour ${utilisateur.nom},
 
 La date de votre réservation pour "${salle.nom}" a été modifiée.
 
 Ancienne date : ${ancienneDate}
 Nouvelle date : ${autresChamps.date}
 Horaire : ${reservation.heure_debut} - ${reservation.heure_fin}
-�??? Modifiée le ${new Date().toLocaleString()}`;
+Modifiée le ${new Date().toLocaleString("fr-FR", { timeZone: "Africa/Lome" })}`;
 
         notifications.push({
           type: 'date_change',
@@ -1393,16 +1359,16 @@ Horaire : ${reservation.heure_debut} - ${reservation.heure_fin}
         historyAction += `, Date modifiée`;
       }
 
-      // �??� Notification pour changement d'horaire
+      // Notification pour changement d'horaire
       if ((autresChamps.heure_debut && autresChamps.heure_debut !== ancienneHeureDebut) ||
           (autresChamps.heure_fin && autresChamps.heure_fin !== ancienneHeureFin)) {
-        const messageHoraire = `�??? Bonjour ${utilisateur.nom},
+        const messageHoraire = `Bonjour ${utilisateur.nom},
 
 L'horaire de votre réservation pour "${salle.nom}" le ${reservation.date} a été modifié.
 
 Ancien horaire : ${ancienneHeureDebut} - ${ancienneHeureFin}
 Nouvel horaire : ${reservation.heure_debut} - ${reservation.heure_fin}
-�??? Modifiée le ${new Date().toLocaleString()}`;
+Modifiée le ${new Date().toLocaleString("fr-FR", { timeZone: "Africa/Lome" })}`;
 
         notifications.push({
           type: 'time_change',
@@ -1438,7 +1404,10 @@ Nouvel horaire : ${reservation.heure_debut} - ${reservation.heure_fin}
             action: historyAction,
             description: `Modification de la réservation ${reservation.id}.`,
             reservation_id: reservation.id,
-            details: { 
+            details: {
+                champs_modifies: Object.keys(autresChamps),
+                avant: pickFields(req.auditSnapshot, Object.keys(autresChamps)),
+                apres: pickFields(reservation.toJSON(), Object.keys(autresChamps)),
                 ancien_statut: ancienStatut, 
                 nouveau_statut: reservation.statut,
                 ancienne_date: ancienneDate,
@@ -1470,64 +1439,55 @@ Nouvel horaire : ${reservation.heure_debut} - ${reservation.heure_fin}
               salle: salle.nom,
               date: reservation.date,
               heure: reservation.heure_debut,
-              modifié_par: req.user?.email,
+              modifie_par_id: req.user?.id,
               type_modification: notification.type
             }
           });
 
-          // Tentative d'envoi par email
-          try {
-            await sendEmail(
-              utilisateur.email, 
-              notification.subject, 
-              notification.message
-            );
-          } catch (emailError) {
-            console.warn("�??� Envoi email échoué :", emailError.message);
-          }
-
         } catch (notificationError) {
-          console.error("a�? Erreur notification :", notificationError.message);
+          logger.error("Notification de réservation impossible", notificationError);
           // Les erreurs de notification ne doivent pas faire échouer la mise à jour
         }
       }
 
       // Log général des modifications
       if (notifications.length > 0) {
-        fs.appendFileSync(
-          "logs/reservation_modifications.log",
-          `${new Date().toISOString()} | reservation_id:${reservation.id} | user:${utilisateur.email} | modifications:${notifications.length} | types:[${notifications.map(n => n.type).join(',')}] | modifié_par:${req.user?.email}\n`
-        );
+        logger.info('Notifications de modification préparées', {
+          reservationId: reservation.id,
+          modificationCount: notifications.length,
+          types: notifications.map((notification) => notification.type),
+          actorId: req.user?.id
+        });
       }
 
       return res.json({
         success: true,
-        message: "a?? Réservation mise à jour",
+        message: "Réservation mise à jour",
         updated: reservation,
         notifications_sent: notifications.length,
         modifications_detected: notifications.map(n => n.type)
       });
 
     } catch (error) {
-      console.error("a�? Erreur PUT /api/reservations/update/:id :", error);
+      console.error("Erreur PUT /api/reservations/update/:id :", error);
       
       // Gestion des erreurs de validation Sequelize
       if (error.name === 'SequelizeValidationError') {
-        return res.status(400).json({
-          error: "�??? Données de réservation invalides",
-          details: error.errors.map(e => e.message)
-        });
+        return res.status(400).json(withDevelopmentDetails(
+          { error: "Données de réservation invalides" },
+          new Error(error.errors.map(e => e.message).join('; '))
+        ));
       }
 
       // Gestion des erreurs de contraintes
       if (error.name === 'SequelizeUniqueConstraintError') {
         return res.status(409).json({
-          error: "�??? Conflit de réservation détecté"
+          error: "Conflit de réservation détecté"
         });
       }
 
       return res.status(500).json({ 
-        error: "a�? Erreur serveur lors de la mise à jour" 
+        error: "Erreur serveur lors de la mise à jour"
       });
     }
   }
@@ -1578,8 +1538,8 @@ Nouvel horaire : ${reservation.heure_debut} - ${reservation.heure_fin}
  *       409:
  *         description: Conflit de créneaux
  */
-router.post("/create-multiple", authMiddleware, async (req, res) => {
-  const { room_id, motif, description, isMultiDay, date_debut, date_fin, timeSlots, departement, department_id } = req.body;
+router.post("/create-multiple", authMiddleware, validators.validateCreateMultipleReservations, trackWrite(async (req, res) => {
+  const { room_id, motif, description, isMultiDay, date_debut, date_fin, timeSlots, departement, department_id, nombre_participants } = req.body;
   const userId = req.user.id;
   const crypto = require('crypto');
 
@@ -1587,17 +1547,31 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
     return res.status(400).json({ error: "Données manquantes (salle, motif, créneaux)" });
   }
 
-  const t = await Reservation.sequelize.transaction();
-
+  let t;
   try {
+    t = await Reservation.sequelize.transaction(BOOKING_TRANSACTION);
+    const receipt = await bookingReceipt(req, t);
+    if (receipt?.ids) {
+      await t.commit();
+      return replay(res, receipt.ids);
+    }
+    const bookingSettings = await Setting.findOne({ transaction: t });
+
+    await lockBookableRoom({
+      Room,
+      roomId: room_id,
+      transaction: t,
+      participants: nombre_participants ?? 1
+    });
+
     const groupId = crypto.randomUUID();
     const reservationsToCreate = [];
     
     // Calcul des dates
     let dates = [];
     if (isMultiDay && date_debut && date_fin) {
-      let current = new Date(date_debut);
-      const end = new Date(date_fin);
+      let current = parseLomeDateTime(date_debut, "00:00");
+      const end = parseLomeDateTime(date_fin, "00:00");
       // Sécurité pour éviter boucle infinie
       if (current > end) {
          throw new Error("La date de début doit être avant la date de fin");
@@ -1615,17 +1589,15 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
         current.setDate(current.getDate() + 1);
       }
     } else {
-      dates.push(new Date(date_debut));
+      dates.push(parseLomeDateTime(date_debut, "00:00"));
     }
 
-    // Gérer le département (texte ou id)
-    let departmentId = null;
-    if (department_id) {
-      departmentId = department_id;
-    } else if (departement && departement.trim()) {
-      const [dep] = await require('../models').Department.findOrCreate({ where: { name: departement.trim() } });
-      departmentId = dep.id;
-    }
+    const departmentId = await resolveDepartmentId({
+      Department,
+      departmentId: department_id,
+      departmentName: departement,
+      transaction: t
+    });
 
     // Génération des objets de réservation
     for (const date of dates) {
@@ -1634,8 +1606,14 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
       for (const slot of timeSlots) {
         // Construction des dates complètes
         // Attention: slot.heure_debut est "HH:mm:ss" ou "HH:mm"
-        const startDateTime = new Date(`${dateStr}T${slot.heure_debut}`);
-        const endDateTime = new Date(`${dateStr}T${slot.heure_fin}`);
+        const startDateTime = parseLomeDateTime(dateStr, slot.heure_debut);
+        const endDateTime = parseLomeDateTime(dateStr, slot.heure_fin);
+
+        validateBookingWindow({
+          startDateTime,
+          endDateTime,
+          settings: bookingSettings
+        });
 
         // Validation basique
         if (endDateTime <= startDateTime) {
@@ -1649,30 +1627,40 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
           date_fin: endDateTime,
           motif: description ? `${motif}\n\n${description}` : motif,
           statut: 'en_attente',
-          group_id: groupId
-          ,department_id: departmentId
+          group_id: groupId,
+          department_id: departmentId,
+          nombre_participants: nombre_participants ?? 1
         });
+      }
+    }
+
+    const orderedReservations = [...reservationsToCreate].sort(
+      (left, right) => left.date_debut - right.date_debut
+    );
+    for (let index = 1; index < orderedReservations.length; index += 1) {
+      if (orderedReservations[index].date_debut < orderedReservations[index - 1].date_fin) {
+        throw new ReservationIntegrityError(
+          "Deux créneaux de la demande multiple se chevauchent.",
+          409
+        );
       }
     }
 
     // Vérification des conflits pour TOUTES les réservations
     for (const resData of reservationsToCreate) {
-      const conflict = await Reservation.findOne({
-        where: {
-          room_id: resData.room_id,
-          statut: { [Op.notIn]: ['annulee', 'rejetee'] },
-          [Op.or]: [
-            {
-              date_debut: { [Op.lt]: resData.date_fin },
-              date_fin: { [Op.gt]: resData.date_debut }
-            }
-          ]
-        },
+      const conflict = await findReservationConflict({
+        Reservation,
+        roomId: resData.room_id,
+        startDateTime: resData.date_debut,
+        endDateTime: resData.date_fin,
         transaction: t
       });
 
       if (conflict) {
-        throw new Error(`Conflit de réservation le ${resData.date_debut.toLocaleString()} avec une réservation existante.`);
+        throw new ReservationIntegrityError(
+          `Conflit de réservation le ${resData.date_debut.toLocaleString()} avec une réservation existante.`,
+          409
+        );
       }
     }
 
@@ -1690,14 +1678,10 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
 
     // Notification pour les admins (ceux qui ont le rôle 'admin' ou 'responsable')
     // Respecter le setting `suppress_admin_if_responsable_notified` si activé
-    const { Setting, Room } = require('../models');
     let admins = [];
-    let settings = null;
-    try {
-      settings = await Setting.getSettings();
-    } catch (sErr) {
-      console.warn('⚠️ Impossible de lire les settings:', sErr && sErr.message);
-    }
+    // Réutiliser la lecture de la transaction. Quand le pool est plein,
+    // chaque création doit pouvoir terminer sans attendre une seconde connexion.
+    const settings = bookingSettings;
 
     // Si suppression activée et que la salle a un responsable, notifier uniquement le responsable
     let notifiedAdminIds = [];
@@ -1748,49 +1732,7 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
       admins = await User.findAll({ where: { id: notifiedAdminIds }, attributes: ['id', 'email', 'prenom', 'nom'], transaction: t });
     }
 
-    // Envoi d'emails transaction commitée : confirmation à l'utilisateur et demande de validation aux admins/responsables
-    try {
-      const user = await User.findByPk(userId, { transaction: t });
-      if (user && user.email) {
-        // Email confirmation à l'utilisateur
-        await emailService.sendEmail({
-          to: user.email,
-          subject: 'Confirmation de demande de réservation multiple',
-          html: `
-            <h1>Demande enregistrée</h1>
-            <p>Bonjour ${user.prenom} ${user.nom},</p>
-            <p>Votre demande de réservation multiple a bien été prise en compte.</p>
-            <p><strong>Détails :</strong></p>
-            <ul>
-                <li>Nombre de créneaux : ${createdReservations.length}</li>
-                <li>Salle ID : ${room_id}</li>
-                <li>Motif : ${motif}</li>
-            </ul>
-            <p>Vous recevrez une notification dès qu'elle sera traitée.</p>
-          `
-        });
-
-        // Email demande de validation à chaque admin/responsable
-        for (const admin of admins) {
-          if (admin.email) {
-            await emailService.sendNewReservationToAdmins(admin.email, {
-              userName: `${user.prenom} ${user.nom}`,
-              userEmail: user.email,
-              roomName: `Salle #${room_id}`,
-              date: dates[0] ? dates[0].toLocaleDateString('fr-FR') : '',
-              startTime: timeSlots[0]?.heure_debut || '',
-              endTime: timeSlots[timeSlots.length - 1]?.heure_fin || '',
-              motif: motif,
-              department: departmentId ? departmentId.toString() : ''
-            });
-          }
-        }
-      }
-    } catch (emailError) {
-      console.error("Erreur lors de la préparation/envoi des emails:", emailError);
-    }
-
-    // Création de l'historique
+    // L'historique fait partie de la même transaction que les réservations.
     const historyRecords = createdReservations.map((r, index) => ({
       user_id: userId,
       type: 'CREATION',
@@ -1799,9 +1741,11 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
       reservation_id: r.id,
       details: { group_id: groupId, motif, total_count: createdReservations.length }
     }));
-    
-    await History.bulkCreate(historyRecords, { transaction: t });
 
+    await History.bulkCreate(historyRecords, { transaction: t });
+    await enqueue(t, createdReservations[0], 'receipt', [{ id: userId }]);
+    await enqueue(t, createdReservations[0], 'created', admins);
+    await receipt?.save(createdReservations.map(row => row.id));
     await t.commit();
 
     res.status(201).json({
@@ -1812,11 +1756,20 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
     });
 
   } catch (error) {
-    await t.rollback();
+    if (t && !t.finished) {
+      await t.rollback().catch(err => logger.error('Annulation de transaction impossible', err));
+    }
+    if (isDatabaseOutage(error)) return unavailable(res);
     console.error("Erreur create-multiple:", error);
-    res.status(400).json({ error: error.message || "Erreur lors de la création des réservations multiples" });
+    if (error instanceof ReservationIntegrityError) {
+      return res.status(error.statusCode).json({ error: error.message, conflict: error.details });
+    }
+    return res.status(500).json(withDevelopmentDetails(
+      { error: "Erreur lors de la création des réservations multiples" },
+      error
+    ));
   }
-});
+}));
 
 /**
  * @swagger
@@ -1847,69 +1800,71 @@ router.post("/create-multiple", authMiddleware, async (req, res) => {
  *       404:
  *         description: Réservation introuvable
  */
-router.put('/cancel/:id', authMiddleware, verifyMinimumRole('user'), async (req, res) => {
+router.put('/cancel/:id', authMiddleware, verifyMinimumRole('user'), validators.validateId, async (req, res) => {
   const { id } = req.params;
+  let transaction;
   try {
+    transaction = await sequelize.transaction();
     const reservation = await Reservation.findByPk(id, {
       include: [
         { model: User, as: 'utilisateur', attributes: ['id', 'nom', 'prenom', 'email'] },
         { model: Room, as: 'salle', attributes: ['id', 'nom'] }
-      ]
+      ],
+      transaction,
+      lock: transaction.LOCK.UPDATE
     });
 
-    if (!reservation) return res.status(404).json({ error: 'Réservation introuvable' });
+    if (!reservation) {
+      await transaction.rollback();
+      return res.status(404).json({ error: 'Réservation introuvable' });
+    }
 
     // Autoriser uniquement le créateur ou un admin
     if (reservation.user_id !== req.user.id && req.user.role !== 'admin') {
+      await transaction.rollback();
       return res.status(403).json({ error: "Vous n'êtes pas autorisé à annuler cette réservation" });
     }
 
-    if (reservation.statut === 'annulee') {
-      return res.status(400).json({ error: 'Réservation déjà annulée' });
-    }
-
     const ancienStatut = reservation.statut;
+    assertReservationTransition(ancienStatut, 'annulee');
     reservation.statut = 'annulee';
-    await reservation.save();
+    await reservation.save({ transaction });
 
-    // Notification à l'utilisateur (si autre que l'initiateur)
-    try {
-      await Notification.create({
-        user_id: reservation.user_id,
-        type: 'reservation_cancelled',
-        titre: 'Réservation annulée',
-        message: `Votre réservation pour la salle "${reservation.salle?.nom || 'N/A'}" le ${reservation.date || ''} a été annulée.`,
-        reservation_id: reservation.id,
-        lu: false
-      });
-    } catch (e) {
-      console.error('Erreur création notification annulation:', e);
-    }
+    await Notification.create({
+      user_id: reservation.user_id,
+      type: 'reservation_cancelled',
+      titre: 'Réservation annulée',
+      message: `Votre réservation pour la salle "${reservation.salle?.nom || 'N/A'}" le ${reservation.date || ''} a été annulée.`,
+      reservation_id: reservation.id,
+      lu: false
+    }, { transaction });
 
-    // Historique
-    try {
-      await History.create({
-        user_id: req.user.id,
-        type: 'ANNULATION',
-        action: 'Annulation de réservation',
-        description: `Réservation ${reservation.id} annulée par ${req.user.email || req.user.id}`,
-        reservation_id: reservation.id,
-        details: { ancien_statut: ancienStatut, nouveau_statut: 'annulee' }
-      });
-    } catch (e) {
-      console.error('Erreur création historique annulation:', e);
-    }
+    await History.create({
+      user_id: req.user.id,
+      type: 'ANNULATION',
+      action: 'Annulation de réservation',
+      description: `Réservation ${reservation.id} annulée par l'utilisateur ${req.user.id}`,
+      reservation_id: reservation.id,
+      details: { ancien_statut: ancienStatut, nouveau_statut: 'annulee' }
+    }, { transaction });
+
+    await transaction.commit();
 
     return res.json({ success: true, updated: reservation });
   } catch (error) {
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
+    if (error instanceof ReservationTransitionError) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        current_status: error.currentStatus,
+        target_status: error.targetStatus
+      });
+    }
     console.error('Erreur PUT /reservations/cancel/:id :', error);
     return res.status(500).json({ error: 'Erreur serveur' });
   }
 });
 
 module.exports = router;
-
-
-
-
-

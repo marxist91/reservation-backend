@@ -2,6 +2,7 @@ const nodemailer = require("nodemailer");
 const https = require('https');
 const fs = require("fs");
 const path = require("path");
+const logger = require('../helpers/logger');
 
 /**
  * Service d'envoi d'emails pour le système de réservation
@@ -59,7 +60,7 @@ class EmailService {
             return [room.responsable.email];
           }
         } catch (err) {
-          console.warn('⚠️ Erreur récupération responsable de salle:', err.message);
+          logger.warn('Récupération du responsable de salle impossible', err);
         }
       }
 
@@ -73,7 +74,7 @@ class EmailService {
 
       return users.map(u => u.email).filter(email => email);
     } catch (error) {
-      console.error('❌ Erreur récupération admins/responsables:', error.message);
+      logger.error('Récupération des destinataires autorisés impossible', error);
       return [];
     }
   }
@@ -92,7 +93,7 @@ class EmailService {
         console.warn('⚠️  Logo non trouvé:', logoPath);
       }
     } catch (error) {
-      console.error('⚠️  Erreur chargement logo:', error.message);
+      logger.warn('Chargement du logo impossible', error);
     }
   }
 
@@ -127,7 +128,7 @@ class EmailService {
       this.isConfigured = true;
       console.log('✅ Service email configuré avec succès');
     } catch (error) {
-      console.error('❌ Erreur lors de la configuration du service email:', error.message);
+      logger.error('Configuration du service email impossible', error);
       this.isConfigured = false;
     }
   }
@@ -136,7 +137,7 @@ class EmailService {
    * Vérifie si le service email est configuré
    */
   isReady() {
-    return this.isConfigured && this.transporter !== null;
+    return process.env.EMAIL_ENABLED !== 'false' && this.isConfigured && this.transporter !== null;
   }
 
   /**
@@ -182,40 +183,19 @@ class EmailService {
             padding: 40px 20px;
         }
         
-        try {
-          // Si une clé Resend est présente, on l'active (préférée en production)
-          if (process.env.RESEND_API_KEY) {
-            this.resendApiKey = process.env.RESEND_API_KEY;
-            this.resendEnabled = true;
-            console.log('✅ Resend API configurée (envoi via API HTTP)');
-          }
-          // Si SendGrid est configuré, on l'active
-          if (process.env.SENDGRID_API_KEY) {
-            this.sendgridApiKey = process.env.SENDGRID_API_KEY;
-            this.sendgridEnabled = true;
-            console.log('✅ SendGrid API configurée (envoi via API HTTP)');
-          }
-
-          this.transporter = nodemailer.createTransport({
-            host: process.env.EMAIL_HOST,
-            port: parseInt(process.env.EMAIL_PORT, 10),
-            secure: process.env.EMAIL_SECURE === 'true', // true pour port 465, false pour les autres
-            auth: {
-              user: process.env.EMAIL_USER,
-              pass: process.env.EMAIL_PASSWORD,
-            },
-            // Timeouts pour éviter les blocages sur serveurs cloud
-            connectionTimeout: 10000, // 10 secondes pour établir la connexion
-            greetingTimeout: 10000,   // 10 secondes pour le greeting SMTP
-            socketTimeout: 15000,     // 15 secondes pour les opérations socket
-          });
-
-          this.isConfigured = true;
-          console.log('✅ Service email (nodemailer) configuré avec succès');
-        } catch (error) {
-          console.error('❌ Erreur lors de la configuration du service email:', error.message);
-          this.isConfigured = false;
+        .container {
+            max-width: 640px;
+            margin: auto;
+            background: white;
         }
+
+        .header {
+            padding: 30px 20px;
+            background: #102c4c;
+            text-align: center;
+        }
+
+        .logo-container {
             background: rgba(255, 255, 255, 0.95);
             padding: 15px 25px;
             border-radius: 12px;
@@ -584,7 +564,7 @@ class EmailService {
     return this.getBaseTemplate({
       title: 'Réservation Validée - Port Autonome de Lomé',
       content,
-      actionUrl: `${process.env.APP_URL || 'http://localhost:5173'}/mes-reservations`,
+      actionUrl: `${process.env.APP_URL || 'http://localhost:5173'}/reservations`,
       actionText: '📱 Voir mes réservations'
     });
   }
@@ -803,6 +783,7 @@ class EmailService {
     
     const content = `
       <h2>📝 Nouvelle demande en attente de validation</h2>
+      ${data.count > 1 ? `<p>${data.count} créneaux en attente. Premier créneau ci-dessous.</p>` : ''}
       <p>Une demande de réservation vient d'être soumise et nécessite votre <strong style="color: #3b82f6;">approbation</strong>.</p>
       
       <div class="info-box">
@@ -854,11 +835,11 @@ class EmailService {
     
     const content = `
       <h2>✅ Bonne nouvelle : Proposition acceptée !</h2>
-      <p>Bonjour <strong>${proposerName}</strong>,</p>
-      <p><strong style="color: #3b82f6;">${userName}</strong> vient d'accepter la proposition alternative que vous avez soumise.</p>
+      <p>Bonjour${proposerName ? ' <strong>' + proposerName + '</strong>' : ''},</p>
+      <p><strong style="color: #3b82f6;">${userName}</strong> vient d'accepter la proposition alternative.</p>
       
       <div class="success-box">
-        <h3>🎉 Réservation confirmée</h3>
+        <h3>🎉 Réservation validée</h3>
         <p><strong>Salle :</strong> <span style="color: #16a34a; font-weight: 600;">${roomName}</span></p>
         <p><strong>📅 Date :</strong> ${date}</p>
         <p><strong>🕐 Horaire :</strong> ${time}</p>
@@ -895,7 +876,7 @@ class EmailService {
    */
   async sendEmail({ to, subject, html }) {
     if (!this.isReady()) {
-      console.warn('⚠️  Service email non configuré. Email non envoyé à:', to);
+      logger.warn('Service e-mail non configuré', { recipientCount: String(to).split(',').length });
       return null;
     }
     // Si Resend est activé, on envoie via l'API HTTP (préféré en production)
@@ -903,14 +884,14 @@ class EmailService {
       try {
         const result = await this.sendViaResend({ to, subject, html });
         if (result && result.status === 'ok') {
-          console.log(`✅ Email envoyé via Resend à ${to}: ${result.data?.id || 'ok'}`);
+          logger.info('Email envoyé via Resend', { recipientCount: String(to).split(',').length });
           return result;
         }
 
-        console.error('❌ Erreur Resend:', result);
+        logger.error('Échec de l’envoi via Resend', result);
         return null;
       } catch (err) {
-        console.error('❌ Exception envoi via Resend:', err.message || err);
+        logger.error('Exception pendant l’envoi via Resend', err);
         return null;
       }
     }
@@ -920,13 +901,13 @@ class EmailService {
       try {
         const sgResult = await this.sendViaSendGrid({ to, subject, html });
         if (sgResult && sgResult.status === 'ok') {
-          console.log(`✅ Email envoyé via SendGrid à ${to}`);
+          logger.info('Email envoyé via SendGrid', { recipientCount: String(to).split(',').length });
           return sgResult;
         }
-        console.error('❌ Erreur SendGrid:', sgResult);
+        logger.error('Échec de l’envoi via SendGrid', sgResult);
         return null;
       } catch (err) {
-        console.error('❌ Exception envoi via SendGrid:', err.message || err);
+        logger.error('Exception pendant l’envoi via SendGrid', err);
         return null;
       }
     }
@@ -940,13 +921,13 @@ class EmailService {
         html,
       });
 
-      console.log(`✅ Email envoyé à ${to}: ${info.messageId}`);
+      logger.info('Email envoyé via SMTP', { recipientCount: String(to).split(',').length });
       return info;
     } catch (error) {
       // Log l'erreur mais ne pas la propager - fail silently
       // Ceci permet à l'application de continuer même si l'email échoue
-      console.error(`❌ Erreur lors de l'envoi d'email à ${to}:`, error.message);
-      console.warn('📧 L\'email n\'a pas été envoyé mais la notification en base reste active');
+      logger.error('Échec de l’envoi e-mail', error);
+      logger.warn('La notification interne reste active malgré l’échec e-mail');
       return null; // Retourne null au lieu de throw pour continuer l'exécution
     }
   }
@@ -1095,7 +1076,7 @@ class EmailService {
         to: adminsEmails.join(','),
         subject: 'ℹ️ FYI: Réservation validée - Port Autonome de Lomé',
         html: htmlFYI,
-      }).catch(err => console.error('❌ Erreur envoi aux responsables:', err.message));
+      }).catch(err => logger.error('Envoi aux responsables impossible', err));
     }
 
     return userEmailResult;
@@ -1147,7 +1128,7 @@ class EmailService {
         to: adminsEmails.join(','),
         subject: 'ℹ️ FYI: Réservation refusée - Port Autonome de Lomé',
         html: htmlFYI,
-      }).catch(err => console.error('❌ Erreur envoi aux responsables:', err.message));
+      }).catch(err => logger.error('Envoi aux responsables impossible', err));
     }
 
     return userEmailResult;
@@ -1178,7 +1159,7 @@ class EmailService {
         to: adminsEmails.join(','),
         subject: 'ℹ️ FYI: Alternative proposée - Port Autonome de Lomé',
         html: htmlFYI,
-      }).catch(err => console.error('❌ Erreur envoi aux responsables:', err.message));
+      }).catch(err => logger.error('Envoi aux responsables impossible', err));
     }
 
     return userEmailResult;
@@ -1219,7 +1200,7 @@ class EmailService {
         to: otherAdmins.join(','),
         subject: '✅ Proposition alternative acceptée - Port Autonome de Lomé',
         html,
-      }).catch(err => console.error('❌ Erreur envoi aux responsables:', err.message));
+      }).catch(err => logger.error('Envoi aux responsables impossible', err));
     }
 
     return proposerEmailResult;

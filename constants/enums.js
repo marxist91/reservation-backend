@@ -7,7 +7,9 @@
 exports.RESERVATION_STATUTS = [
   "en_attente",
   "validee",
-  "annulee"
+  "rejetee",
+  "annulee",
+  "terminee"
 ];
 
 exports.ROLES_RESERVATION_VALIDATION = ["admin", "responsable"];

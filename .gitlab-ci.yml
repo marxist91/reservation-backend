@@ -4,6 +4,12 @@ stages:
   - build
   - deploy
 
+secret-scanning:
+  stage: validate
+  script:
+    - npm run security:secrets
+  allow_failure: false
+
 mysql-env-validation:
   stage: validate
   script:

@@ -6,51 +6,31 @@ const path = require("path");
 const authMiddleware = require("../middlewares/authMiddleware");
 const verifyRole = require("../middlewares/verifyRole");
 const { ROLES_NOTIFICATION_VIEW, ROLES_ADMIN } = require("../constants/permissions");
-const autoAudit = require("../middlewares/autoAudit");
 
 const { Notification } = require("../models");
-const ACTIONS = require("../constants/actions");
+const { validators } = require('../middleware/validation');
 
-// GET /api/notifications (Liste des notifications - Chaque utilisateur voit uniquement SES notifications)
-router.get("/", authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), async (req, res) => {
+// Les deux chemins renvoient uniquement la boîte personnelle du destinataire.
+router.get(["/", "/mine"], authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), async (req, res) => {
   try {
-    const userId = req.user.id;
-    const userRole = req.user.role;
-    
-    // Chaque utilisateur (y compris admin) voit uniquement les notifications qui lui sont destinées
-    // La logique de qui reçoit quelles notifications est gérée à la CRÉATION (routes/reservations.js)
-    // Le setting `suppress_admin_if_responsable_notified` contrôle si les admins reçoivent des notifications
-    const whereClause = { user_id: userId };
-    
     const notifications = await Notification.findAll({
-      where: whereClause,
-      order: [["created_at", "DESC"]]
+      where: { user_id: req.user.id },
+      order: [["created_at", "DESC"], ["id", "DESC"]],
+      raw: true
     });
-    console.log(`📧 Notifications renvoyées pour user ${userId} (${userRole}):`, notifications.length, 'notification(s)');
+    // MySQL renvoie le TINYINT brut sans conversion Sequelize.
+    for (const row of notifications) {
+      if (row.lu != null) row.lu = Boolean(row.lu);
+    }
     res.json(notifications);
   } catch (error) {
-    console.error("❌ Erreur GET /notifications :", error);
-    res.status(500).json({ error: "Erreur serveur notifications" });
-  }
-});
-
-// GET /api/notifications/mine (Alias pour /)
-router.get("/mine", authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const notifications = await Notification.findAll({
-      where: { user_id: userId },
-      order: [["created_at", "DESC"]] // Utilisation de created_at (snake_case)
-    });
-    res.json(notifications);
-  } catch (error) {
-    console.error(" Erreur GET /notifications/mine :", error);
+    console.error("Erreur GET /notifications :", error);
     res.status(500).json({ error: "Erreur serveur notifications" });
   }
 });
 
 // POST /api/notifications (Créer une notification - Admin ou interne)
-router.post("/", authMiddleware, verifyRole(ROLES_ADMIN), async (req, res) => {
+router.post("/", authMiddleware, verifyRole(ROLES_ADMIN), validators.validateNotificationCreate, async (req, res) => {
   try {
     const { user_id, type, titre, message, reservation_id } = req.body;
     
@@ -65,7 +45,7 @@ router.post("/", authMiddleware, verifyRole(ROLES_ADMIN), async (req, res) => {
       message,
       reservation_id,
       lu: false
-    });
+    }, { manual: true });
 
     res.status(201).json(notif);
   } catch (error) {
@@ -75,7 +55,7 @@ router.post("/", authMiddleware, verifyRole(ROLES_ADMIN), async (req, res) => {
 });
 
 // DELETE /api/notifications/:id (Supprimer une notification)
-router.delete("/:id", authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), async (req, res) => {
+router.delete("/:id", authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), validators.validateId, async (req, res) => {
   try {
     const { id } = req.params;
     const notif = await Notification.findByPk(id);
@@ -84,7 +64,7 @@ router.delete("/:id", authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), async
       return res.status(404).json({ error: "Notification introuvable" });
     }
 
-    if (notif.user_id !== req.user.id && req.user.role !== 'admin') {
+    if (notif.user_id !== req.user.id) {
       return res.status(403).json({ error: "Accès non autorisé" });
     }
 
@@ -98,7 +78,7 @@ router.delete("/:id", authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), async
 
 
 // GET /api/notifications/logs (Ancien GET / pour les admins - lecture des logs)
-router.get("/logs", authMiddleware, verifyRole(ROLES_ADMIN), async (req, res) => {
+router.get("/logs", authMiddleware, verifyRole(ROLES_ADMIN), validators.validateDateQuery, async (req, res) => {
   const { date } = req.query;
   const logPath = path.join(__dirname, "..", "logs", "notifications.log");
 
@@ -146,19 +126,18 @@ router.put(
     "/:notificationId/read",
     authMiddleware,
     verifyRole(ROLES_NOTIFICATION_VIEW),
+    validators.validateNotificationId,
     async (req, res) => {
       try {
         const { notificationId } = req.params;
-        const userRole = req.user.role;
         const notif = await Notification.findByPk(notificationId);
   
         if (!notif) {
           return res.status(404).json({ error: "Notification introuvable" });
         }
         
-        // Admin et responsables peuvent marquer n'importe quelle notification
-        const isAdminOrResponsable = userRole === 'admin' || userRole === 'responsable' || userRole === 'responsable_salle';
-        if (notif.user_id !== req.user.id && !isAdminOrResponsable) {
+        // Une notification reste personnelle, quel que soit le rôle du compte.
+        if (notif.user_id !== req.user.id) {
             return res.status(403).json({ error: "Accès non autorisé" });
         }
   
@@ -173,6 +152,21 @@ router.put(
     }
   );
 
+// Une sélection peut couvrir plusieurs pages, mais reste limitée au destinataire.
+router.put('/read-selection', authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), async (req, res) => {
+  const ids = req.body?.ids;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 1000 ||
+      ids.some(id => !Number.isSafeInteger(id) || id < 1)) {
+    return res.status(400).json({ error: 'Sélection de notifications invalide' });
+  }
+  try {
+    await Notification.update({ lu: true }, { where: { user_id: req.user.id, lu: false, id: ids } });
+    return res.json({ success: true });
+  } catch {
+    return res.status(500).json({ error: 'Impossible de marquer les notifications comme lues' });
+  }
+});
+
 // PUT /api/notifications/read-all
 router.put(
     "/read-all",
@@ -181,25 +175,10 @@ router.put(
     async (req, res) => {
       try {
         const userId = req.user.id;
-        const userRole = req.user.role;
-        const { Op } = require('sequelize');
-        
-        let whereClause = { user_id: userId, lu: false };
-        
-        // Admin et responsables marquent leurs propres + les notifications de demandes
-        if (userRole === 'admin' || userRole === 'responsable' || userRole === 'responsable_salle') {
-          const globalTypes = ['new_reservation', 'reservation_pending', 'reservation_cancelled'];
-          whereClause = {
-            lu: false,
-            [Op.or]: [
-              { user_id: userId },
-              { type: { [Op.in]: globalTypes } }
-            ]
-          };
-        }
-        
+        const whereClause = { user_id: userId, lu: false };
+
         await Notification.update({ lu: true }, { where: whereClause });
-        console.log(`✅ Notifications marquées comme lues pour ${userRole}`);
+        console.log(`✅ Notifications personnelles marquées comme lues pour user ${userId}`);
         return res.json({ success: true });
       } catch (error) {
         console.error(" Erreur PUT /notifications/read-all :", error);
@@ -207,29 +186,5 @@ router.put(
       }
     }
   );
-
-// DELETE /api/notifications/:notificationId
-router.delete("/:notificationId", authMiddleware, verifyRole(ROLES_NOTIFICATION_VIEW), async (req, res) => {
-    try {
-      const { notificationId } = req.params;
-      const notif = await Notification.findByPk(notificationId);
-
-      if (!notif) {
-        return res.status(404).json({ error: "Notification introuvable" });
-      }
-
-      if (notif.user_id !== req.user.id && req.user.role !== 'admin') {
-        return res.status(403).json({ error: "Accès non autorisé" });
-      }
-
-      await notif.destroy();
-
-      return res.json({ success: true, deletedId: notificationId });
-    } catch (error) {
-      console.error(" Erreur DELETE /notifications/:id :", error);
-      return res.status(500).json({ error: "Impossible de supprimer la notification" });
-    }
-  }
-);
 
 module.exports = router;
